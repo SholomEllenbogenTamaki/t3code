@@ -72,6 +72,8 @@ export interface RuntimePolicyV2Shape {
   readonly resolve: (input: {
     readonly thread: OrchestrationV2AppThread;
     readonly modelSelection: ModelSelection;
+    /** Skips the tracked-folder scan for callers that read only `cwd`. */
+    readonly cwdOnly?: true;
   }) => Effect.Effect<ProviderAdapter.ProviderAdapterV2RuntimePolicy, RuntimePolicyV2Error>;
 }
 
@@ -178,18 +180,22 @@ export const layerFromProjectStore: Layer.Layer<
             ),
           ));
         // The turn can still run in its own cwd, as a single-folder thread does.
-        const workspace = yield* workspaceFolders
-          .forThread({
-            projectId: input.thread.projectId,
-            worktreePath: input.thread.worktreePath,
-          })
-          .pipe(
-            Effect.catch((cause) =>
-              Effect.logWarning("Could not resolve the thread's tracked folders.", cause).pipe(
-                Effect.as(undefined),
-              ),
-            ),
-          );
+        const workspace =
+          input.cwdOnly === true
+            ? undefined
+            : yield* workspaceFolders
+                .forThread({
+                  projectId: input.thread.projectId,
+                  worktreePath: input.thread.worktreePath,
+                })
+                .pipe(
+                  Effect.catch((cause) =>
+                    Effect.logWarning(
+                      "Could not resolve the thread's tracked folders.",
+                      cause,
+                    ).pipe(Effect.as(undefined)),
+                  ),
+                );
         return ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
           runtimeMode: providerRuntimeMode(input.thread.runtimeMode, supportedRuntimeModes),
           interactionMode: input.thread.interactionMode,
