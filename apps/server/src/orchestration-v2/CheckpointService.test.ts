@@ -753,7 +753,7 @@ it.effect("threads in one folder share snapshots yet keep their own diff and rew
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect("a clean repository root is snapshotted from HEAD and diffed only when it moved", () =>
+it.effect("a clean repository root starts a turn from HEAD's tree without staging", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -764,12 +764,10 @@ it.effect("a clean repository root is snapshotted from HEAD and diffed only when
       Effect.sync(() =>
         NodeChildProcess.execFileSync("git", args, { cwd, encoding: "utf8" }).trim(),
       );
-    const commit = (message: string) =>
-      git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qam", message);
     yield* git("init", "-q", "-b", "main");
     yield* fileSystem.writeFileString(path.join(cwd, "a.txt"), "one\n");
     yield* git("add", ".");
-    yield* commit("init");
+    yield* git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
 
     const scope: OrchestrationV2CheckpointScope = {
       id: CheckpointScopeId.make("checkpoint-scope:clean-root"),
@@ -832,27 +830,18 @@ it.effect("a clean repository root is snapshotted from HEAD and diffed only when
             appRunOrdinal: ordinalWithinScope,
             capturedAt: scope.createdAt,
           })
-          .pipe(
-            Effect.map((checkpoint) => ({
-              status: checkpoint.status,
-              files: checkpoint.files.map((file) => file.path),
-            })),
-          );
+          .pipe(Effect.map((checkpoint) => checkpoint.files.map((file) => file.path)));
 
       yield* checkpoints.captureBaseline({ scope, ordinalWithinScope: 0 });
       assert.strictEqual(yield* treeOf(0), yield* git("rev-parse", "HEAD^{tree}"));
-      // A turn that leaves the folder clean on the same commit changed nothing.
-      assert.deepEqual(yield* turnFiles(1), { status: "ready", files: [] });
-      // A turn that commits its edit still lists it.
-      yield* fileSystem.writeFileString(path.join(cwd, "a.txt"), "two\n");
-      yield* commit("two");
-      assert.deepEqual(yield* turnFiles(2), { status: "ready", files: ["a.txt"] });
-      assert.strictEqual(yield* treeOf(2), yield* git("rev-parse", "HEAD^{tree}"));
       assert.strictEqual(yield* Ref.get(staged), 0);
-      // Uncommitted work is staged as before.
-      yield* fileSystem.writeFileString(path.join(cwd, "a.txt"), "three\n");
-      assert.deepEqual(yield* turnFiles(3), { status: "ready", files: ["a.txt"] });
+      // The turn's own snapshot still stages, and its diff against HEAD's tree lists the edit.
+      yield* fileSystem.writeFileString(path.join(cwd, "a.txt"), "two\n");
+      assert.deepEqual(yield* turnFiles(1), ["a.txt"]);
       assert.strictEqual(yield* Ref.get(staged), 1);
+      // A folder left with uncommitted work is staged at the next turn's start.
+      yield* checkpoints.captureBaseline({ scope, ordinalWithinScope: 2 });
+      assert.strictEqual(yield* Ref.get(staged), 2);
     }).pipe(Effect.provide(layerTest));
   }).pipe(Effect.provide(NodeServices.layer)),
 );
