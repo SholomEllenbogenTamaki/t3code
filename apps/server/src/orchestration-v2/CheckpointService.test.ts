@@ -1,3 +1,5 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Sets up and reads a scratch repository.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -18,15 +20,19 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 
 const layerNoTrackedFolders = Layer.merge(
@@ -585,4 +591,137 @@ it.effect(
         }).pipe(Effect.provide(layerTest));
       }
     }),
+);
+
+it.effect(
+  "threads starting in one folder share a baseline yet keep their own diff and rewind",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fileSystem.realPath(
+        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-shared-baseline-" }),
+      );
+      const git = (...args: ReadonlyArray<string>) =>
+        Effect.sync(() =>
+          NodeChildProcess.execFileSync("git", args, { cwd, encoding: "utf8" }).trim(),
+        );
+      yield* git("init", "-q", "-b", "main");
+      yield* fileSystem.writeFileString(path.join(cwd, "a.txt"), "one\n");
+      yield* git("add", ".");
+      yield* git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+
+      const scopeFor = (name: string): OrchestrationV2CheckpointScope => ({
+        id: CheckpointScopeId.make(`checkpoint-scope:shared-${name}`),
+        threadId: ThreadId.make(`thread:shared-${name}`),
+        runId: RunId.make(`run:shared-${name}:1`),
+        nodeId: NodeId.make(`node:shared-${name}:1`),
+        parentScopeId: null,
+        providerThreadId: ProviderThreadId.make(`provider-thread:shared-${name}`),
+        kind: "root_run",
+        ordinalWithinParent: 0,
+        advancesAppRunCount: true,
+        cwd,
+        createdAt: DateTime.makeUnsafe("2026-07-28T00:00:00.000Z"),
+      });
+      const [busy, first, second] = [scopeFor("busy"), scopeFor("first"), scopeFor("second")];
+
+      // The busy thread's capture holds the folder until released, so both baselines queue behind it.
+      const busyStarted = yield* Deferred.make<void>();
+      const releaseBusy = yield* Deferred.make<void>();
+      const snapshots = yield* Ref.make(0);
+      const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+      const layerStore = Layer.effect(
+        CheckpointStore.CheckpointStore,
+        Effect.gen(function* () {
+          const store = yield* CheckpointStore.CheckpointStore;
+          return {
+            ...store,
+            captureCheckpoint: (input) =>
+              Effect.gen(function* () {
+                yield* Ref.update(snapshots, (count) => count + 1);
+                if (input.checkpointRef.includes("/ordinal/1")) {
+                  yield* Deferred.succeed(busyStarted, undefined);
+                  yield* Deferred.await(releaseBusy);
+                }
+                return yield* store.captureCheckpoint(input);
+              }),
+          } satisfies CheckpointStore.CheckpointStore["Service"];
+        }),
+      ).pipe(
+        Layer.provide(
+          CheckpointStore.layer.pipe(
+            Layer.provide(
+              VcsDriverRegistry.layer.pipe(
+                Layer.provide(VcsProcess.layer.pipe(Layer.provide(layerNode))),
+              ),
+            ),
+            Layer.provide(layerNode),
+          ),
+        ),
+      );
+      const layerTest = CheckpointService.layer.pipe(
+        Layer.provide(Layer.mergeAll(IdAllocator.layer, layerNoTrackedFolders, layerStore)),
+        Layer.provideMerge(NodeCrypto.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+        const turnCheckpoint = (scope: OrchestrationV2CheckpointScope) =>
+          checkpoints.capture({
+            scope,
+            ordinalWithinScope: 1,
+            runId: scope.runId!,
+            nodeId: scope.nodeId!,
+            appRunOrdinal: 1,
+            capturedAt: scope.createdAt,
+          });
+        const busyTurn = yield* turnCheckpoint(busy).pipe(Effect.forkChild);
+        yield* Deferred.await(busyStarted);
+        const baselines = yield* Effect.forEach(
+          [first, second],
+          (scope) => checkpoints.captureBaseline({ scope, ordinalWithinScope: 0 }),
+          { concurrency: "unbounded", discard: true },
+        ).pipe(Effect.forkChild);
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(releaseBusy, undefined);
+        yield* Fiber.join(busyTurn);
+        yield* Fiber.join(baselines);
+
+        const refOf = (scope: OrchestrationV2CheckpointScope, ordinalWithinScope: number) =>
+          CheckpointService.checkpointRefForScopeOrdinal({ scopeId: scope.id, ordinalWithinScope });
+        const firstBaseline = yield* refOf(first, 0);
+        const secondBaseline = yield* refOf(second, 0);
+        // One snapshot for both baselines, plus the busy thread's.
+        assert.strictEqual(yield* Ref.get(snapshots), 2);
+        assert.strictEqual(
+          yield* git("rev-parse", `${secondBaseline}^{commit}`),
+          yield* git("rev-parse", `${firstBaseline}^{commit}`),
+        );
+
+        yield* fileSystem.writeFileString(path.join(cwd, "b.txt"), "two\n");
+        const secondTurn = yield* turnCheckpoint(second);
+        assert.deepEqual(
+          secondTurn.files.map((file) => file.path),
+          ["b.txt"],
+        );
+        const baseline = yield* checkpoints.materializeBaselineCheckpoint({
+          scope: second,
+          ordinalWithinScope: 0,
+          nodeId: second.nodeId!,
+          capturedAt: second.createdAt,
+        });
+        yield* checkpoints.restore({
+          targets: [{ scope: second, checkpoint: baseline }],
+          scopes: [second],
+        });
+        assert.isFalse(yield* fileSystem.exists(path.join(cwd, "b.txt")));
+        assert.strictEqual(yield* fileSystem.readFileString(path.join(cwd, "a.txt")), "one\n");
+        // The rewind left the other thread's baseline where it was.
+        assert.strictEqual(
+          yield* git("rev-parse", `${firstBaseline}^{commit}`),
+          yield* git("rev-parse", `${secondBaseline}^{commit}`),
+        );
+      }).pipe(Effect.provide(layerTest));
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
