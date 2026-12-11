@@ -691,7 +691,19 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 maxRunningTitleGenerations,
               )}
                 AND ${excludeRestartContinuations ? sql`candidate.effect_type != 'provider-runtime.continue'` : sql`1 = 1`}
-                AND ${threadIds === undefined ? sql`1 = 1` : sql`candidate.thread_id IN ${sql.in(threadIds)}`}
+                AND ${
+                  threadIds === undefined
+                    ? sql`1 = 1`
+                    : // A restart continuation has no run until it starts, so a task_cancel in the
+                      // prioritized thread's turn could not stop it: those keep their place.
+                      sql`candidate.thread_id IN ${sql.in(threadIds)}
+                        AND NOT EXISTS (
+                          SELECT 1 FROM orchestration_v2_effect_outbox AS continuation
+                          WHERE continuation.status = 'pending'
+                            AND continuation.available_at <= ${nowIso}
+                            AND continuation.effect_type = 'provider-runtime.continue'
+                        )`
+                }
               ORDER BY candidate.available_at ASC, candidate.created_at ASC, candidate.effect_id ASC
               LIMIT 1
             )
