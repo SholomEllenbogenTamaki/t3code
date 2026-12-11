@@ -11,6 +11,7 @@ import {
   TurnItemId,
   type OrchestrationV2ForceStopThreadResult,
   type OrchestrationV2Run,
+  type OrchestrationV2ServerCommand,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
@@ -85,6 +86,7 @@ import {
   normalizeThreadPullRequestKey,
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -109,8 +111,11 @@ import {
 } from "@t3tools/provider-core/server/subagentProjection";
 import {
   DispatchModeLimit,
+  type DispatchModeLimitValue,
   type DispatchModeRefusal,
+  type DispatchModes,
 } from "../orchestration-v2/DispatchModeLimit.ts";
+import type { OrchestratorV2Shape } from "../orchestration-v2/Orchestrator.ts";
 import type {
   ProjectionRecordField,
   ProjectionRecordFilter,
@@ -917,7 +922,7 @@ type OrchestratorMcpTaskCancelOneInput = Omit<
   "taskId" | "taskIds" | "all"
 > & { readonly taskId: NodeId };
 
-// Each stop writes under the parent thread's lock and shares one database.
+// A bulk stop's per-task reads and follow-up commands; its writes share one hold of the parent's lock.
 const BULK_CANCEL_CONCURRENCY = 8;
 const DEFAULT_TASK_LIST_LIMIT = 50;
 
@@ -2720,6 +2725,251 @@ const make = Effect.gen(function* () {
     return task;
   });
 
+  // Cancelling stops the child and every task under it, each a write to a thread its user may
+  // have raised above the parent's modes since it was delegated. All of them are checked before
+  // anything is stopped.
+  const assertTaskStoppable = Effect.fn("OrchestratorMcpService.assertStoppable")(function* (
+    modes: DispatchModes,
+    threadId: ThreadId,
+  ): Effect.fn.Return<void, OrchestratorMcpFailure> {
+    const shell = yield* threadManagement
+      .getThreadShell(threadId)
+      .pipe(Effect.mapError(threadManagementFailure));
+    if (shell !== null && shell.deletedAt === null) {
+      yield* resolveRuntimeMode(modes.runtimeMode, shell.runtimeMode);
+      yield* resolveInteractionMode(modes.interactionMode, shell.interactionMode);
+    }
+    const childThreadIds = yield* threadManagement
+      .listAppOwnedChildThreadIds(threadId)
+      .pipe(Effect.mapError(threadManagementFailure));
+    for (const childThreadId of childThreadIds) {
+      yield* assertTaskStoppable(modes, childThreadId);
+    }
+  });
+
+  /** A task `task_cancel` has checked and will stop, with the request key its commands derive from. */
+  interface LocalTaskCancel {
+    readonly scope: McpThreadInvocationScope;
+    readonly taskId: NodeId;
+    readonly childThreadId: ThreadId;
+    readonly current: OrchestratorMcpDelegateTaskResult;
+    readonly parentTask: OrchestrationV2Subagent | undefined;
+    readonly key: string;
+    readonly reason: string | undefined;
+    readonly limit: DispatchModeLimitValue & {
+      readonly refused: Ref.Ref<DispatchModeRefusal | undefined>;
+    };
+  }
+
+  type PlannedTaskCancel =
+    | { readonly done: OrchestratorMcpTaskCancelResult }
+    | {
+        readonly stop: LocalTaskCancel;
+        /** The status a task that already had its result keeps. */
+        readonly terminal: TerminalTaskStatus | undefined;
+      };
+
+  const childStopCommand = (cancel: LocalTaskCancel) => ({
+    type: "thread.stop" as const,
+    commandId: stableCommandId({
+      scope: cancel.scope,
+      requestKey: cancel.key,
+      operation: "cancel-task",
+    }),
+    threadId: cancel.childThreadId,
+    stopDelegatedTasks: false,
+    reason: agentStopReason(cancel.reason),
+  });
+
+  const stopTaskDescendants =
+    (cancel: LocalTaskCancel) => (remoteDispatch: OrchestratorV2Shape["dispatch"]) =>
+      threadManagement.stopDelegatedTasks({
+        threadId: cancel.childThreadId,
+        commandId: childStopCommand(cancel).commandId,
+        reason: agentStopReason(cancel.reason),
+        remoteDispatch,
+      });
+
+  const taskStopFailure = (taskId: NodeId) => (error: unknown) =>
+    failure(
+      "task_not_cancellable",
+      `Unable to stop delegated task ${taskId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+    );
+
+  // Checked before the stop; a user raising one of these threads meanwhile is caught again under
+  // that thread's lock, which leaves it running.
+  const refusedOr = (cancel: LocalTaskCancel, error: OrchestratorMcpFailure) =>
+    Effect.flatMap(Ref.get(cancel.limit.refused), (refusal) =>
+      Effect.fail(
+        refusal === undefined
+          ? error
+          : failure(
+              refusal.mode === "runtime"
+                ? "runtime_mode_escalation_denied"
+                : "interaction_mode_escalation_denied",
+              `Thread ${refusal.threadId} now runs in ${refusal.runtimeMode}/${refusal.interactionMode} mode, above this thread's; its user changed it while the task was being cancelled.`,
+            ),
+      ),
+    );
+
+  // Stop preserves the queue for Resume. Cancelling a task must also remove its queued turns,
+  // including the parent's follow-ups and held ones.
+  const cancelQueuedTaskRuns = Effect.fn("OrchestratorMcpService.cancelQueuedTaskRuns")(function* (
+    cancel: LocalTaskCancel,
+  ) {
+    const { runs } = yield* threadManagement.getThreadRecords(cancel.childThreadId, ["runs"], {
+      runStatuses: ["queued"],
+    });
+    const queued = runs.filter((run) => run.status === "queued");
+    if (queued.length === 0) return;
+    const { messages } = yield* threadManagement.getThreadRecords(
+      cancel.childThreadId,
+      ["messages"],
+      { messageRoles: ["user"], messageIds: queued.map((run) => run.userMessageId) },
+    );
+    const parentMessageIds = new Set(
+      messages
+        .filter((message) => message.senderThreadId === cancel.scope.thread.threadId)
+        .map((message) => message.id),
+    );
+    for (const run of queued) {
+      if (
+        run.delegatedTaskId !== cancel.taskId &&
+        run.id !== cancel.current.childRunId &&
+        !parentMessageIds.has(run.userMessageId)
+      )
+        continue;
+      yield* threadManagement.dispatch({
+        type: "queued-run.cancel",
+        commandId: stableCommandId({
+          scope: cancel.scope,
+          requestKey: cancel.key,
+          operation: `cancel-task-queued-run:${run.id}`,
+        }),
+        threadId: cancel.childThreadId,
+        runId: run.id,
+      });
+    }
+  }, Effect.mapError(threadManagementFailure));
+
+  // A follow-up that lost its child run stays running on the parent, while its status here
+  // comes from the child's last run. Stop on the parent cancels that task.
+  const cancelOrphanTask = Effect.fn("OrchestratorMcpService.cancelOrphanTask")(function* <E>(
+    cancel: Pick<LocalTaskCancel, "scope" | "taskId" | "parentTask" | "key">,
+    dispatch: (
+      command: Extract<OrchestrationV2ServerCommand, { readonly type: "subagent.stop" }>,
+    ) => Effect.Effect<unknown, E>,
+  ) {
+    const { parentTask } = cancel;
+    if (parentTask?.runId == null || !isOrchestrationV2WorkActive(parentTask.status)) return false;
+    yield* dispatch({
+      type: "subagent.stop",
+      commandId: stableCommandId({
+        scope: cancel.scope,
+        requestKey: cancel.key,
+        operation: "cancel-task-orphan",
+      }),
+      threadId: cancel.scope.thread.threadId,
+      runId: parentTask.runId,
+      subagentId: parentTask.id,
+    });
+    const { subagents } = yield* threadManagement.getThreadRecords(
+      cancel.scope.thread.threadId,
+      ["subagents"],
+      { subagentIds: [cancel.taskId] },
+    );
+    return subagents.some((task) => task.id === cancel.taskId && task.status === "cancelled");
+  }, Effect.mapError(threadManagementFailure));
+
+  const disposeDeliveryCommand = (cancel: LocalTaskCancel) =>
+    cancel.parentTask?.completionDelivery?.state === "disposed"
+      ? undefined
+      : {
+          type: "delegated_task.completion-delivery.dispose" as const,
+          commandId: stableCommandId({
+            scope: cancel.scope,
+            requestKey: cancel.key,
+            operation: "cancel-task-completion-delivery",
+          }),
+          parentThreadId: cancel.scope.thread.threadId,
+          taskId: cancel.taskId,
+        };
+
+  const disposeFailure = (taskId: NodeId) => (error: unknown) =>
+    failure(
+      "orchestration_error",
+      `Unable to dispose delegated task ${taskId} completion delivery: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+    );
+
+  const logDisposeFailure = (taskId: NodeId) => (cause: Cause.Cause<unknown>) =>
+    Effect.logWarning("orchestrator-mcp.cancel-task.delivery-dispose-failed", { taskId, cause });
+
+  /**
+   * Checks a local task and decides how it stops: `done` when it settles without a child stop.
+   * A task with its result is still stopped, since its child can run work for another turn.
+   */
+  const planLocalCancel = Effect.fn("OrchestratorMcpService.planLocalCancel")(function* (
+    cancel: LocalTaskCancel,
+  ): Effect.fn.Return<PlannedTaskCancel, OrchestratorMcpFailure> {
+    yield* assertTaskStoppable(cancel.limit, cancel.childThreadId);
+    if (isTerminalTaskStatus(cancel.current.status)) {
+      return { stop: cancel, terminal: cancel.current.status };
+    }
+    const child = yield* loadThreadRecords(cancel.childThreadId, ["runs"]);
+    if (
+      cancel.current.workState !== "waiting_for_children" &&
+      ThreadManagementService.latestActiveRun(child) === undefined &&
+      !child.runs.some(
+        (run) =>
+          run.status === "queued" &&
+          (run.delegatedTaskId === cancel.taskId || run.id === cancel.current.childRunId),
+      )
+    ) {
+      if (yield* cancelOrphanTask(cancel, threadManagement.dispatch)) {
+        return { done: { taskId: cancel.taskId, status: "cancelled" } };
+      }
+      return yield* failure(
+        "task_not_cancellable",
+        `Delegated task ${cancel.taskId} has no interruptible child run.`,
+      );
+    }
+    return { stop: cancel, terminal: undefined };
+  });
+
+  /** A stopped task's parent commands, under the hold of the parent's lock the stop took. */
+  const afterTaskStop = Effect.fn("OrchestratorMcpService.afterTaskStop")(function* (
+    cancel: LocalTaskCancel,
+    terminal: TerminalTaskStatus | undefined,
+    dispatch: OrchestratorV2Shape["dispatch"],
+    stopped: { readonly completionDeliveryDisposed: boolean },
+  ) {
+    const cancelled = terminal === undefined ? false : yield* cancelOrphanTask(cancel, dispatch);
+    const dispose = stopped.completionDeliveryDisposed ? undefined : disposeDeliveryCommand(cancel);
+    const disposed =
+      dispose === undefined
+        ? Exit.void
+        : yield* dispatch(dispose).pipe(
+            Effect.asVoid,
+            Effect.mapError(disposeFailure(cancel.taskId)),
+            Effect.exit,
+          );
+    return { cancelled, disposed };
+  });
+
+  const makeLocalTaskCancel = Effect.fn("OrchestratorMcpService.makeLocalTaskCancel")(function* (
+    input: Omit<LocalTaskCancel, "limit"> & { readonly modes: DispatchModes },
+  ) {
+    const { modes, ...rest } = input;
+    return {
+      ...rest,
+      limit: {
+        runtimeMode: modes.runtimeMode,
+        interactionMode: modes.interactionMode,
+        refused: yield* Ref.make<DispatchModeRefusal | undefined>(undefined),
+      },
+    } satisfies LocalTaskCancel;
+  });
+
   const service: OrchestratorMcpServiceShape = OrchestratorMcpService.of({
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
       const { parent, limits } = yield* loadCaller(scope, ["runs"]);
@@ -3460,201 +3710,52 @@ const make = Effect.gen(function* () {
       }
       const key = yield* requestKey(input.clientRequestId);
       const parentProjection = yield* loadThreadRecords(scope.thread.threadId, []);
-      // Cancelling stops the child and every task under it, each a write to a
-      // thread its user may have raised above the parent's modes since it was
-      // delegated. All of them are checked before anything is stopped.
-      const assertStoppable = Effect.fn("OrchestratorMcpService.assertStoppable")(function* (
-        threadId: ThreadId,
-      ): Effect.fn.Return<void, OrchestratorMcpFailure> {
-        const shell = yield* threadManagement
-          .getThreadShell(threadId)
-          .pipe(Effect.mapError(threadManagementFailure));
-        if (shell !== null && shell.deletedAt === null) {
-          yield* resolveRuntimeMode(parentProjection.thread.runtimeMode, shell.runtimeMode);
-          yield* resolveInteractionMode(
-            parentProjection.thread.interactionMode,
-            shell.interactionMode,
-          );
-        }
-        const childThreadIds = yield* threadManagement
-          .listAppOwnedChildThreadIds(threadId)
-          .pipe(Effect.mapError(threadManagementFailure));
-        for (const childThreadId of childThreadIds) {
-          yield* assertStoppable(childThreadId);
-        }
-      });
-      yield* assertStoppable(childThreadId);
       const parentTask = (yield* loadTasks(scope.thread.threadId, [input.taskId])).find(
         (task) => task.id === input.taskId && task.origin === "app_owned",
       );
+      const cancel = yield* makeLocalTaskCancel({
+        scope,
+        taskId: input.taskId,
+        childThreadId,
+        current,
+        parentTask,
+        key,
+        reason: input.reason,
+        modes: parentProjection.thread,
+      });
+      const planned = yield* planLocalCancel(cancel);
+      if ("done" in planned) return planned.done;
+      const stopWithinLimit = threadManagement
+        .cancelDelegatedTask({
+          parentThreadId: scope.thread.threadId,
+          taskId: input.taskId,
+          command: childStopCommand(cancel),
+          stopDescendants: stopTaskDescendants(cancel),
+        })
+        .pipe(
+          Effect.mapError(taskStopFailure(input.taskId)),
+          Effect.andThen(cancelQueuedTaskRuns(cancel)),
+          Effect.provideService(DispatchModeLimit, cancel.limit),
+          Effect.catch((error) => refusedOr(cancel, error)),
+        );
+      const dispose = disposeDeliveryCommand(cancel);
       const disposeCompletionDelivery =
-        parentTask?.completionDelivery?.state === "disposed"
+        dispose === undefined
           ? Effect.void
           : threadManagement
-              .dispatch({
-                type: "delegated_task.completion-delivery.dispose",
-                commandId: stableCommandId({
-                  scope,
-                  requestKey: key,
-                  operation: "cancel-task-completion-delivery",
-                }),
-                parentThreadId: scope.thread.threadId,
-                taskId: input.taskId,
-              })
-              .pipe(
-                Effect.asVoid,
-                Effect.mapError((error) =>
-                  failure(
-                    "orchestration_error",
-                    `Unable to dispose delegated task ${input.taskId} completion delivery: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                  ),
-                ),
-              );
-      const stopChild = Effect.gen(function* () {
-        const commandId = stableCommandId({ scope, requestKey: key, operation: "cancel-task" });
-        const reason = agentStopReason(input.reason);
-        const command = {
-          type: "thread.stop" as const,
-          commandId,
-          threadId: childThreadId,
-          stopDelegatedTasks: false,
-          reason,
-        };
-        yield* threadManagement
-          .cancelDelegatedTask({
-            parentThreadId: scope.thread.threadId,
-            taskId: input.taskId,
-            command,
-            stopDescendants: (remoteDispatch) =>
-              threadManagement.stopDelegatedTasks({
-                threadId: childThreadId,
-                commandId,
-                reason,
-                remoteDispatch,
-              }),
-          })
-          .pipe(
-            Effect.mapError((error) =>
-              failure(
-                "task_not_cancellable",
-                `Unable to stop delegated task ${input.taskId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-              ),
-            ),
-          );
-        const stopped = yield* threadManagement
-          .getThreadRecords(childThreadId, ["runs", "messages"], { messageRoles: ["user"] })
-          .pipe(Effect.mapError(threadManagementFailure));
-        const parentMessageIds = new Set(
-          stopped.messages
-            .filter((message) => message.senderThreadId === scope.thread.threadId)
-            .map((message) => message.id),
-        );
-        for (const run of stopped.runs) {
-          if (
-            run.status !== "queued" ||
-            (run.delegatedTaskId !== input.taskId &&
-              run.id !== current.childRunId &&
-              !parentMessageIds.has(run.userMessageId))
-          )
-            continue;
-          // Stop preserves the queue for Resume. Cancelling a task must also
-          // remove its queued turns, including the parent's follow-ups and held ones.
-          yield* threadManagement
-            .dispatch({
-              type: "queued-run.cancel",
-              commandId: stableCommandId({
-                scope,
-                requestKey: key,
-                operation: `cancel-task-queued-run:${run.id}`,
-              }),
-              threadId: childThreadId,
-              runId: run.id,
-            })
-            .pipe(Effect.mapError(threadManagementFailure));
-        }
-      });
-      // Checked above; a user raising one of these threads meanwhile is
-      // caught again under that thread's lock, which leaves it running.
-      const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
-      const stopWithinLimit = stopChild.pipe(
-        Effect.provideService(DispatchModeLimit, {
-          runtimeMode: parentProjection.thread.runtimeMode,
-          interactionMode: parentProjection.thread.interactionMode,
-          refused,
-        }),
-        Effect.catch((error) =>
-          Effect.flatMap(Ref.get(refused), (refusal) =>
-            Effect.fail(
-              refusal === undefined
-                ? error
-                : failure(
-                    refusal.mode === "runtime"
-                      ? "runtime_mode_escalation_denied"
-                      : "interaction_mode_escalation_denied",
-                    `Thread ${refusal.threadId} now runs in ${refusal.runtimeMode}/${refusal.interactionMode} mode, above this thread's; its user changed it while the task was being cancelled.`,
-                  ),
-            ),
-          ),
-        ),
-      );
-      // A follow-up that lost its child run stays running on the parent, while its
-      // status here comes from the child's last run. Stop on the parent cancels that task.
-      const cancelOrphan = Effect.gen(function* () {
-        if (parentTask?.runId == null || !isOrchestrationV2WorkActive(parentTask.status))
-          return false;
-        yield* threadManagement.dispatch({
-          type: "subagent.stop",
-          commandId: stableCommandId({
-            scope,
-            requestKey: key,
-            operation: "cancel-task-orphan",
-          }),
-          threadId: scope.thread.threadId,
-          runId: parentTask.runId,
-          subagentId: parentTask.id,
-        });
-        const { subagents } = yield* threadManagement.getThreadRecords(
-          scope.thread.threadId,
-          ["subagents"],
-          { subagentIds: [input.taskId] },
-        );
-        return subagents.some((task) => task.id === input.taskId && task.status === "cancelled");
-      }).pipe(Effect.mapError(threadManagementFailure));
-      if (isTerminalTaskStatus(current.status)) {
-        // The child can still run work for another turn, so it is stopped either way.
+              .dispatch(dispose)
+              .pipe(Effect.asVoid, Effect.mapError(disposeFailure(input.taskId)));
+      if (planned.terminal !== undefined) {
         yield* stopWithinLimit;
-        const cancelled = yield* cancelOrphan;
+        const cancelled = yield* cancelOrphanTask(cancel, threadManagement.dispatch);
         yield* disposeCompletionDelivery;
         return {
           taskId: input.taskId,
-          status: cancelled ? "cancelled" : current.status,
+          status: cancelled ? "cancelled" : planned.terminal,
         } satisfies OrchestratorMcpTaskCancelResult;
       }
-      const child = yield* loadThreadRecords(childThreadId, ["runs"]);
-      if (
-        current.workState !== "waiting_for_children" &&
-        ThreadManagementService.latestActiveRun(child) === undefined &&
-        !child.runs.some(
-          (run) =>
-            run.status === "queued" &&
-            (run.delegatedTaskId === input.taskId || run.id === current.childRunId),
-        )
-      ) {
-        if (yield* cancelOrphan) return { taskId: input.taskId, status: "cancelled" };
-        return yield* failure(
-          "task_not_cancellable",
-          `Delegated task ${input.taskId} has no interruptible child run.`,
-        );
-      }
       yield* stopWithinLimit;
-      yield* disposeCompletionDelivery.pipe(
-        Effect.catchCause((cause) =>
-          Effect.logWarning("orchestrator-mcp.cancel-task.delivery-dispose-failed", {
-            taskId: input.taskId,
-            cause,
-          }),
-        ),
-      );
+      yield* disposeCompletionDelivery.pipe(Effect.catchCause(logDisposeFailure(input.taskId)));
       return {
         taskId: input.taskId,
         status: "cancel_requested",
@@ -3758,24 +3859,107 @@ const make = Effect.gen(function* () {
               .map((task) => task.id)
           : [...new Set(input.taskIds)];
       const key = yield* requestKey(input.clientRequestId);
-      // Each stop is a whole `task_cancel`: the same mode checks, descendants and receipts.
-      const outcomes = yield* Effect.forEach(
+      const parentProjection = yield* loadThreadRecords(scope.thread.threadId, []);
+      const itemInput = (taskId: NodeId) => ({
+        taskId,
+        ...(input.reason === undefined ? {} : { reason: input.reason }),
+        clientRequestId: batchItemKey(key, `cancel:${taskId}`),
+      });
+      // Every check a single `task_cancel` makes, per task and outside any lock.
+      const planned = yield* Effect.forEach(
         taskIds,
-        (taskId) =>
-          owned.has(taskId)
-            ? settleBatchItem(
-                service.cancelTask(scope, {
+        (taskId) => {
+          const task = owned.get(taskId);
+          if (task === undefined) {
+            return Effect.succeed<BatchItemOutcome<PlannedTaskCancel>>({
+              ok: false,
+              code: "task_not_found",
+              message: `No delegated task with id ${taskId} exists on this thread.`,
+            });
+          }
+          return settleBatchItem(
+            Effect.gen(function* () {
+              if (task.childThreadId === null) {
+                // A task in a linked environment stops through the link.
+                return {
+                  done: yield* remoteDelegation.cancel(scope, task, itemInput(taskId)),
+                } satisfies PlannedTaskCancel as PlannedTaskCancel;
+              }
+              const current = yield* readTask(scope, taskId);
+              if (current.childThreadId === null) return yield* taskNotFound(scope, taskId);
+              return yield* planLocalCancel(
+                yield* makeLocalTaskCancel({
+                  scope,
                   taskId,
-                  ...(input.reason === undefined ? {} : { reason: input.reason }),
-                  clientRequestId: batchItemKey(key, `cancel:${taskId}`),
+                  childThreadId: current.childThreadId,
+                  current,
+                  parentTask: task,
+                  key: itemInput(taskId).clientRequestId,
+                  reason: input.reason,
+                  modes: parentProjection.thread,
                 }),
-              )
-            : Effect.succeed<BatchItemOutcome<OrchestratorMcpTaskCancelResult>>({
-                ok: false,
-                code: "task_not_found",
-                message: `No delegated task with id ${taskId} exists on this thread.`,
-              }),
+              );
+            }),
+          );
+        },
         { concurrency: BULK_CANCEL_CONCURRENCY },
+      );
+      const stops = planned.flatMap((outcome) =>
+        outcome.ok && "stop" in outcome.value ? [outcome.value] : [],
+      );
+      // One hold of this thread's lock records every cancel and drops their deliveries.
+      const stopped = yield* threadManagement.cancelDelegatedTasks({
+        parentThreadId: scope.thread.threadId,
+        tasks: stops.map(({ stop: cancel, terminal }) => ({
+          taskId: cancel.taskId,
+          command: childStopCommand(cancel),
+          stopDescendants: stopTaskDescendants(cancel),
+          limit: cancel.limit,
+          disposeCompletionDelivery: disposeDeliveryCommand(cancel) !== undefined,
+          afterStop: (
+            dispatch: OrchestratorV2Shape["dispatch"],
+            stopped: { readonly completionDeliveryDisposed: boolean },
+          ) => afterTaskStop(cancel, terminal, dispatch, stopped),
+        })),
+      });
+      const settled = yield* Effect.forEach(
+        stops,
+        ({ stop: cancel, terminal }, index) => {
+          const { stop, afterStop } = stopped[index]!;
+          return settleBatchItem(
+            Effect.gen(function* () {
+              yield* stop.pipe(Effect.mapError(taskStopFailure(cancel.taskId)));
+              yield* cancelQueuedTaskRuns(cancel).pipe(
+                Effect.provideService(DispatchModeLimit, cancel.limit),
+              );
+              const after = yield* afterStop!;
+              if (terminal === undefined) {
+                if (Exit.isFailure(after.disposed)) {
+                  yield* logDisposeFailure(cancel.taskId)(after.disposed.cause);
+                }
+                return { taskId: cancel.taskId, status: "cancel_requested" as const };
+              }
+              yield* after.disposed;
+              return {
+                taskId: cancel.taskId,
+                status: after.cancelled ? ("cancelled" as const) : terminal,
+              };
+            }).pipe(Effect.catch((error) => refusedOr(cancel, error))) as Effect.Effect<
+              OrchestratorMcpTaskCancelResult,
+              OrchestratorMcpFailure
+            >,
+          );
+        },
+        { concurrency: BULK_CANCEL_CONCURRENCY },
+      );
+      const settledByTask = new Map(stops.map(({ stop }, index) => [stop.taskId, settled[index]!]));
+      const outcomes = planned.map(
+        (outcome, index): BatchItemOutcome<OrchestratorMcpTaskCancelResult> =>
+          !outcome.ok
+            ? outcome
+            : "done" in outcome.value
+              ? { ok: true, value: outcome.value.done }
+              : settledByTask.get(taskIds[index]!)!,
       );
       const result = {
         matched: taskIds.length,

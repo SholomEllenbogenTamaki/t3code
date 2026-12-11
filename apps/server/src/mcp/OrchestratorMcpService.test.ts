@@ -4682,6 +4682,26 @@ describe("OrchestratorMcpService bulk task control", () => {
       };
       const record = (command: OrchestrationV2ServerCommand) =>
         Ref.update(dispatched, (commands) => [...commands, command]);
+      const stop = (command: OrchestrationV2ServerCommand & { readonly threadId: ThreadId }) =>
+        record(command).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              const spec = tasks.get(byChild.get(command.threadId)!)!;
+              if (spec.status === "running") spec.status = "cancelled";
+            }),
+          ),
+        );
+      const dispatch = (command: OrchestrationV2ServerCommand) =>
+        record(command).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              if (command.type === "delegated_task.completion-delivery.dispose") {
+                tasks.get(command.taskId)!.delivery = "disposed";
+              }
+            }),
+          ),
+          Effect.as({ storedEvents: [] } as never),
+        );
       const layerDependencies = Layer.mergeAll(
         NodeServices.layer,
         NodeCrypto.layer,
@@ -4718,26 +4738,21 @@ describe("OrchestratorMcpService bulk task control", () => {
           listAppOwnedChildThreadIds: () => Effect.succeed([]),
           delegatedTaskResultPending: () => Effect.succeed(false),
           stopDelegatedTasks: () => Effect.void,
-          cancelDelegatedTask: ({ command }) =>
-            record(command).pipe(
-              Effect.andThen(
-                Effect.sync(() => {
-                  const spec = tasks.get(byChild.get(command.threadId)!)!;
-                  if (spec.status === "running") spec.status = "cancelled";
-                }),
-              ),
+          cancelDelegatedTask: ({ command }) => stop(command),
+          cancelDelegatedTasks: ({ tasks: cancels }) =>
+            Effect.forEach(cancels, (cancel) =>
+              Effect.gen(function* () {
+                yield* stop(cancel.command);
+                if (cancel.afterStop === undefined) return { stop: Exit.void };
+                return {
+                  stop: Exit.void,
+                  afterStop: yield* Effect.exit(
+                    cancel.afterStop(dispatch, { completionDeliveryDisposed: false }),
+                  ),
+                };
+              }),
             ),
-          dispatch: (command) =>
-            record(command).pipe(
-              Effect.andThen(
-                Effect.sync(() => {
-                  if (command.type === "delegated_task.completion-delivery.dispose") {
-                    tasks.get(command.taskId)!.delivery = "disposed";
-                  }
-                }),
-              ),
-              Effect.as({ storedEvents: [] } as never),
-            ),
+          dispatch,
         }),
         ServerSettings.layerTest(),
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),

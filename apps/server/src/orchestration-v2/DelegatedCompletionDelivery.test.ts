@@ -994,7 +994,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
       }),
   );
 
-  it.effect("acknowledging a queued wake's results rewrites it, then cancels it", () =>
+  it.effect("acknowledging a queued wake's results drops them from it, then cancels it", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const now = yield* DateTime.now;
@@ -1046,9 +1046,13 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
       const rewritten = yield* orchestrator.getThreadProjection(threadId);
       const wake = rewritten.runs.find((run) => run.userMessageId === delivery.messageId)!;
       assert.equal(wake.status, "queued");
+      // The waiting wake's message is written as it starts; its delivery holds what is left.
+      assert.deepEqual(
+        rewritten.runs.find((run) => run.id === runId)?.delegatedCompletion?.delivery?.taskIds,
+        [siblingId],
+      );
       const message = rewritten.messages.find((row) => row.id === delivery.messageId);
-      assert.deepEqual(message?.delegatedCompletion?.taskIds, [siblingId]);
-      assert.equal(message?.text, `Delegated task ${siblingId} [completed]:\nchild finished`);
+      assert.deepEqual(message?.delegatedCompletion?.taskIds, [taskId, siblingId]);
 
       yield* acknowledge(siblingId);
       const cancelled = yield* orchestrator.getThreadProjection(threadId);
@@ -1058,6 +1062,108 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         "cancelled",
       );
       assert.isNull(cancelled.runs.find((run) => run.id === runId)?.delegatedCompletion?.delivery);
+    }),
+  );
+
+  it.effect("a queued wake's message is written once, as it starts, after a restart too", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("queued-wake-start-parent");
+      const runId = RunId.make("queued-wake-start-origin");
+      const taskId = NodeId.make("queued-wake-start-first");
+      const siblingId = NodeId.make("queued-wake-start-sibling");
+      yield* seedParentWithTerminalTask({
+        threadId,
+        projectId: ProjectId.make("queued-wake-start-project"),
+        runId,
+        rootNodeId: NodeId.make("queued-wake-start-root"),
+        taskId,
+        deliveryState: "claimed",
+        deliveryTaskIds: [taskId],
+        siblingTasks: [{ id: siblingId, deliveryState: "claimed" }],
+        completionWake: "always",
+        now,
+      });
+      const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const delivery = parentRun.delegatedCompletion!.delivery!;
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        createdBy: "agent",
+        creationSource: "server",
+        commandId: CommandId.make("queued-wake-start-wake"),
+        threadId,
+        messageId: delivery.messageId,
+        text: "Delegated tasks completed",
+        attachments: [],
+        modelSelection,
+        dispatchMode: { type: "queue_after_active" },
+        delegatedCompletion: {
+          parentRunId: runId,
+          generation: delivery.generation,
+          taskIds: [taskId],
+        },
+      });
+      // The sibling finished while the wake waited, merging into its delivery as a merge does.
+      yield* sink.write({
+        commandId: CommandId.make("queued-wake-start-merge"),
+        events: [
+          {
+            id: EventId.make("event:queued-wake-start-merge"),
+            type: "run.updated",
+            threadId,
+            runId,
+            occurredAt: now,
+            payload: {
+              ...parentRun,
+              delegatedCompletion: {
+                ...parentRun.delegatedCompletion!,
+                delivery: { ...delivery, taskIds: [taskId, siblingId] },
+              },
+            },
+          },
+        ],
+      });
+      const queued = yield* orchestrator.getThreadProjection(threadId);
+      const wake = queued.runs.find((run) => run.userMessageId === delivery.messageId)!;
+      assert.equal(wake.status, "queued");
+      assert.deepEqual(
+        queued.messages.find((row) => row.id === delivery.messageId)?.delegatedCompletion?.taskIds,
+        [taskId],
+      );
+
+      // The parent's turn ended while the server was down; startup resumes the queue.
+      yield* sink.write({
+        commandId: CommandId.make("queued-wake-start-parent-ended"),
+        events: [
+          {
+            id: EventId.make("event:queued-wake-start-parent-ended"),
+            type: "run.updated",
+            threadId,
+            runId,
+            occurredAt: now,
+            payload: {
+              ...queued.runs.find((run) => run.id === runId)!,
+              status: "completed",
+              completedAt: now,
+            },
+          },
+        ],
+      });
+      yield* orchestrator.resumeQueuedRuns;
+
+      const started = yield* orchestrator.getThreadProjection(threadId);
+      assert.notEqual(started.runs.find((run) => run.id === wake.id)?.status, "queued");
+      const message = started.messages.find((row) => row.id === delivery.messageId);
+      assert.deepEqual(message?.delegatedCompletion?.taskIds, [taskId, siblingId]);
+      // The text a merge used to write for both results.
+      assert.equal(
+        message?.text,
+        [taskId, siblingId]
+          .map((id) => `Delegated task ${id} [completed]:\nchild finished`)
+          .join("\n\n"),
+      );
     }),
   );
 
