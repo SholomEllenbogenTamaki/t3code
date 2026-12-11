@@ -1,4 +1,4 @@
-// @effect-diagnostics-next-line nodeBuiltinImport:off -- Batch item keys need a deterministic digest.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Batch item keys need a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 import {
   CommandId,

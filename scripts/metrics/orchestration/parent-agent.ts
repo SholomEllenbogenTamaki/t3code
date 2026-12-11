@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalFetch:off globalDate:off
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch, effecttsgo/global-date -- A standalone ACP agent process with no Effect runtime.
 // The orchestrator's ACP agent for orchestration-scale: it calls the MCP tools its session was
 // handed when the harness posts to its loopback /call, and a `[[hold]]` prompt stays open until
 // /release. The port lands in <control dir>/parent-agent.json on each prompt, which the probe

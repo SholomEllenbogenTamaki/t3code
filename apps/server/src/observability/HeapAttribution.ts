@@ -18,7 +18,7 @@ const REPORTED_SPANS = 8;
 let heapReadAt = -1;
 let heapUsedAt = 0;
 const readHeapUsed = () => {
-  // @effect-diagnostics-next-line globalDate:off -- runs inside the tracer, outside any fiber.
+  // oxlint-disable-next-line effecttsgo/global-date -- runs inside the tracer, outside any fiber.
   const now = Date.now();
   if (now !== heapReadAt) {
     heapReadAt = now;

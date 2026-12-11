@@ -90,75 +90,74 @@ const MAX_OVERTAKES = 8;
  * steady stream of foreground work. A holder is never interrupted, and each lane keeps its own
  * order. Not reentrant.
  */
-export const makePriority = Effect.fn("KeyedLock.makePriority")(function* <Key>(): Effect.fn.Return<
-  PriorityKeyedLock<Key>
-> {
-  // Present while held; the holder is implicit.
-  const entries = new Map<Key, PriorityEntry>();
+export const makePriority = <Key>(): Effect.Effect<PriorityKeyedLock<Key>> =>
+  Effect.sync(() => {
+    // Present while held; the holder is implicit.
+    const entries = new Map<Key, PriorityEntry>();
 
-  const handOff = (key: Key) => {
-    const entry = entries.get(key);
-    if (entry === undefined) return;
-    const takeBackground =
-      entry.background.length > 0 &&
-      (entry.waiting.length === 0 || entry.overtaken >= MAX_OVERTAKES);
-    const next = takeBackground ? entry.background.shift() : entry.waiting.shift();
-    if (next === undefined) {
-      entries.delete(key);
-      return;
-    }
-    entry.overtaken = takeBackground || entry.background.length === 0 ? 0 : entry.overtaken + 1;
-    next.granted = true;
-    Deferred.doneUnsafe(next.grant, Exit.void);
-  };
-
-  const enqueue = (key: Key, background: boolean): PriorityWaiter | undefined => {
-    const entry = entries.get(key);
-    if (entry === undefined) {
-      entries.set(key, { waiting: [], background: [], overtaken: 0 });
-      return undefined;
-    }
-    const waiter: PriorityWaiter = { grant: Deferred.makeUnsafe<void>(), granted: false };
-    (background ? entry.background : entry.waiting).push(waiter);
-    return waiter;
-  };
-
-  const abandon = (key: Key, waiter: PriorityWaiter) =>
-    Effect.sync(() => {
-      if (waiter.granted) return handOff(key);
+    const handOff = (key: Key) => {
       const entry = entries.get(key);
       if (entry === undefined) return;
-      for (const lane of [entry.waiting, entry.background]) {
-        const index = lane.indexOf(waiter);
-        if (index >= 0) lane.splice(index, 1);
+      const takeBackground =
+        entry.background.length > 0 &&
+        (entry.waiting.length === 0 || entry.overtaken >= MAX_OVERTAKES);
+      const next = takeBackground ? entry.background.shift() : entry.waiting.shift();
+      if (next === undefined) {
+        entries.delete(key);
+        return;
       }
-    });
+      entry.overtaken = takeBackground || entry.background.length === 0 ? 0 : entry.overtaken + 1;
+      next.granted = true;
+      Deferred.doneUnsafe(next.grant, Exit.void);
+    };
 
-  const withLane =
-    (background: boolean) =>
-    <A, E, R>(key: Key, effect: Effect.Effect<A, E, R>) =>
-      Effect.uninterruptibleMask((restore) =>
-        Effect.suspend(() => {
-          const waiter = enqueue(key, background);
-          const acquired =
-            waiter === undefined
-              ? Effect.void
-              : restore(Deferred.await(waiter.grant)).pipe(
-                  Effect.onInterrupt(() => abandon(key, waiter)),
-                );
-          return Effect.andThen(
-            acquired,
-            restore(effect).pipe(Effect.ensuring(Effect.sync(() => handOff(key)))),
-          );
-        }),
-      );
+    const enqueue = (key: Key, background: boolean): PriorityWaiter | undefined => {
+      const entry = entries.get(key);
+      if (entry === undefined) {
+        entries.set(key, { waiting: [], background: [], overtaken: 0 });
+        return undefined;
+      }
+      const waiter: PriorityWaiter = { grant: Deferred.makeUnsafe<void>(), granted: false };
+      (background ? entry.background : entry.waiting).push(waiter);
+      return waiter;
+    };
 
-  return {
-    withLock: withLane(false),
-    withBackgroundLock: withLane(true),
-    activeKeys: Effect.sync(() => Array.from(entries.keys())),
-  } satisfies PriorityKeyedLock<Key>;
-});
+    const abandon = (key: Key, waiter: PriorityWaiter) =>
+      Effect.sync(() => {
+        if (waiter.granted) return handOff(key);
+        const entry = entries.get(key);
+        if (entry === undefined) return;
+        for (const lane of [entry.waiting, entry.background]) {
+          const index = lane.indexOf(waiter);
+          if (index >= 0) lane.splice(index, 1);
+        }
+      });
+
+    const withLane =
+      (background: boolean) =>
+      <A, E, R>(key: Key, effect: Effect.Effect<A, E, R>) =>
+        Effect.uninterruptibleMask((restore) =>
+          Effect.suspend(() => {
+            const waiter = enqueue(key, background);
+            const acquired =
+              waiter === undefined
+                ? Effect.void
+                : restore(Deferred.await(waiter.grant)).pipe(
+                    Effect.onInterrupt(() => abandon(key, waiter)),
+                  );
+            return Effect.andThen(
+              acquired,
+              restore(effect).pipe(Effect.ensuring(Effect.sync(() => handOff(key)))),
+            );
+          }),
+        );
+
+    return {
+      withLock: withLane(false),
+      withBackgroundLock: withLane(true),
+      activeKeys: Effect.sync(() => Array.from(entries.keys())),
+    } satisfies PriorityKeyedLock<Key>;
+  });
 
 export interface KeyedRunner<Key> {
   /** Forks `effect` to run once every effect passed earlier for `key` has finished. */
