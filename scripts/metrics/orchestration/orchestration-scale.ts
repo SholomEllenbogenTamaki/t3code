@@ -450,14 +450,16 @@ const startServer = Effect.fn("orchestrationScale.startServer")(function* (
     http.get(`${origin}/`).pipe(
       Effect.timeout(Duration.seconds(1)),
       Effect.retry({ schedule: Schedule.spaced(Duration.millis(100)), times: 3_000 }),
-      Effect.mapError(() => new MetricsError({ message: "server never answered" })),
+      Effect.mapError((cause) => new MetricsError({ message: "server never answered", cause })),
     ),
     exited,
   );
   yield* fs.exists(path.join(dir.baseDir, "userdata/server-runtime.json")).pipe(
     Effect.filterOrFail((recorded) => recorded),
     Effect.retry({ schedule: Schedule.spaced(Duration.millis(100)), times: 3_000 }),
-    Effect.mapError(() => new MetricsError({ message: "server never recorded its runtime state" })),
+    Effect.mapError(
+      (cause) => new MetricsError({ message: "server never recorded its runtime state", cause }),
+    ),
   );
   const readyMs = Math.round((yield* nowMs) - started);
   const inspectorUrl = /ws:\/\/127\.0\.0\.1:\d+\/[\w-]+/.exec(yield* Ref.get(stderr))?.[0];
@@ -1150,7 +1152,8 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
     Effect.filterOrFail((result) => encodeJson(result.value).includes(`"${CHILD_MODEL}"`)),
     Effect.retry({ schedule: Schedule.spaced(Duration.millis(500)), times: 240 }),
     Effect.mapError(
-      () => new MetricsError({ message: `${CHILD_INSTANCE} never advertised ${CHILD_MODEL}` }),
+      (cause) =>
+        new MetricsError({ message: `${CHILD_INSTANCE} never advertised ${CHILD_MODEL}`, cause }),
     ),
   );
   yield* Console.error(
@@ -1663,8 +1666,7 @@ const runOnce = Effect.fn("orchestrationScale.runOnce")(function* (
   checkout: string,
   workload: Workload,
 ) {
-  const cases: ScaleCase[] = [];
-  for (const n of workload.ns) cases.push(yield* runCase(checkout, workload, n));
+  const cases = yield* Effect.forEach(workload.ns, (n) => runCase(checkout, workload, n));
   return { cases };
 });
 
