@@ -146,22 +146,14 @@ export function summarizeT3ToolCalls(
   const selected = done ? completed : results;
   const entityIds = (key: string) =>
     selected.map((call) => id(call.output?.[key]) ?? id(call.input?.[key]));
-  // A batch call (`delegate_tasks`, `task_cancel_many`) counts each task it names or reports.
-  const batchedEntityIds = (batchKey: string, key: string) =>
+  // A `task_cancel` with `taskIds` or `all` counts each task it names or matched.
+  const cancelledTaskIds = () =>
     selected.flatMap((call): ReadonlyArray<string | undefined> => {
-      const outputBatch = call.output?.[batchKey];
-      const inputBatch = call.input?.[batchKey];
-      const batch = Array.isArray(outputBatch)
-        ? outputBatch
-        : Array.isArray(inputBatch)
-          ? inputBatch
-          : undefined;
-      if (batch !== undefined) {
-        return batch.map((entry: unknown) => id(asRecord(entry)?.[key]) ?? id(entry));
-      }
+      const taskIds = call.input?.taskIds;
+      if (Array.isArray(taskIds)) return taskIds.map((taskId: unknown) => id(taskId));
       const matched = call.output?.matched;
       if (typeof matched === "number") return Array.from({ length: matched }, () => undefined);
-      return [id(call.output?.[key]) ?? id(call.input?.[key])];
+      return [id(call.output?.taskId) ?? id(call.input?.taskId)];
     });
   const projectIds = selected.map(
     (call) => id(call.output?.id) ?? id(call.output?.projectId) ?? id(call.input?.projectId),
@@ -182,7 +174,7 @@ export function summarizeT3ToolCalls(
   let label: string;
   switch (action) {
     case "delegate": {
-      const count = countEntities(batchedEntityIds("tasks", "taskId"));
+      const count = countEntities(entityIds("taskId"));
       label = done
         ? resolve(
             msg`${plural(
@@ -251,7 +243,7 @@ export function summarizeT3ToolCalls(
       break;
     }
     case "task-cancel": {
-      const count = countEntities(batchedEntityIds("taskIds", "taskId"));
+      const count = countEntities(cancelledTaskIds());
       label = done
         ? resolve(
             msg`${plural(

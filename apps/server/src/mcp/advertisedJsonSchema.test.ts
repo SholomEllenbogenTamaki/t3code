@@ -93,10 +93,6 @@ it("advertises target.options and modelSelection.options as an object map, not a
     ...optionObjectMap,
   });
   expect(delegate).not.toHaveProperty("anyOf");
-  const batchItem = (
-    advertisedOptions(OrchestratorToolkit.tools.delegate_tasks, ["tasks"]) as { items?: unknown }
-  ).items as { properties?: { target?: { properties?: { options?: unknown } } } };
-  expect(batchItem.properties?.target?.properties?.options).toEqual(delegate);
 
   for (const tool of [
     ProjectToolkit.tools.t3_thread_launch,

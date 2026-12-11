@@ -4377,20 +4377,6 @@
       }
     ]
   ],
-  "b53b8f1dc6177cf4": [
-    [
-      "status",
-      "select",
-      {
-        "completed": "Unteraufgaben delegiert",
-        "declined": "Delegieren von Unteraufgaben abgelehnt",
-        "failed": "Unteraufgaben konnten nicht delegiert werden",
-        "inProgress": "Unteraufgaben werden delegiert",
-        "other": "Unteraufgaben werden delegiert",
-        "stopped": "Delegieren von Unteraufgaben abgebrochen"
-      }
-    ]
-  ],
   "0a9147dafdb6ee71": [
     [
       "status",
@@ -5771,7 +5757,6 @@
   "11cedd35683a1ec6": "Unteraufgabe delegieren",
   "0c5899baa4bdea45": "Status einer delegierten Aufgabe abrufen",
   "0d9ec0d04adbe50c": "Delegierte Aufgabe abbrechen",
-  "a5962db41f62c494": "Unteraufgaben delegieren",
   "753d3f38ab7130b4": "Delegierte Aufgaben auflisten",
   "9294f2a7b3d25ff9": "Delegierte Aufgaben abbrechen",
   "60c9501df6c4b923": "Aufgabe planen",

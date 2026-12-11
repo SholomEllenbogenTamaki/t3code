@@ -1493,27 +1493,17 @@ export const t3Default = (
         hasPendingChildRuns: false,
         summary: null,
       };
-    case "task_cancel":
-      return { taskId: input.taskId, status: "cancel_requested" };
-    case "delegate_tasks": {
-      const tasks = Array.isArray(input.tasks) ? input.tasks : [];
-      return {
-        tasks: tasks.map((_, index) => ({
-          index,
-          taskId: `task-${sample.nextTask++}`,
-          status: "running",
-        })),
-        failed: [],
-        next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
-      };
-    }
-    case "task_list":
-      return {
-        counts: { open: 0, completed: 0, failed: 0, cancelled: 0, interrupted: 0 },
-        tasks: [],
-        nextCursor: null,
-      };
-    case "task_cancel_many": {
+    case "task_cancel": {
+      if (input.list === true) {
+        return {
+          counts: { open: 0, completed: 0, failed: 0, cancelled: 0, interrupted: 0 },
+          tasks: [],
+          nextCursor: null,
+        };
+      }
+      if (input.taskIds === undefined && input.all === undefined) {
+        return { taskId: input.taskId, status: "cancel_requested" };
+      }
       const matched = Array.isArray(input.taskIds) ? new Set(input.taskIds).size : 0;
       return { matched, cancelRequested: matched, cancelled: 0, alreadyFinished: 0, failed: [] };
     }

@@ -4217,20 +4217,6 @@
       }
     ]
   ],
-  "b53b8f1dc6177cf4": [
-    [
-      "status",
-      "select",
-      {
-        "completed": "Delegated child tasks",
-        "declined": "Declined to delegate child tasks",
-        "failed": "Failed to delegate child tasks",
-        "inProgress": "Delegating child tasks",
-        "other": "Delegating child tasks",
-        "stopped": "Stopped delegating child tasks"
-      }
-    ]
-  ],
   "0a9147dafdb6ee71": [
     [
       "status",
@@ -5611,7 +5597,6 @@
   "11cedd35683a1ec6": "Delegate a child task",
   "0c5899baa4bdea45": "Get delegated task status",
   "0d9ec0d04adbe50c": "Cancel a delegated task",
-  "a5962db41f62c494": "Delegate child tasks",
   "753d3f38ab7130b4": "List delegated tasks",
   "9294f2a7b3d25ff9": "Cancel delegated tasks",
   "60c9501df6c4b923": "Schedule a task",

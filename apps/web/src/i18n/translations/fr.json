@@ -4345,20 +4345,6 @@
       }
     ]
   ],
-  "b53b8f1dc6177cf4": [
-    [
-      "status",
-      "select",
-      {
-        "completed": "Tâches enfants déléguées",
-        "declined": "Refus de déléguer des tâches enfants",
-        "failed": "Impossible de déléguer des tâches enfants",
-        "inProgress": "Délégation de tâches enfants",
-        "other": "Délégation de tâches enfants",
-        "stopped": "Arrêt de la délégation de tâches enfants"
-      }
-    ]
-  ],
   "0a9147dafdb6ee71": [
     [
       "status",
@@ -5739,7 +5725,6 @@
   "11cedd35683a1ec6": "Déléguer une tâche enfant",
   "0c5899baa4bdea45": "Récupérer le statut d’une tâche déléguée",
   "0d9ec0d04adbe50c": "Annuler une tâche déléguée",
-  "a5962db41f62c494": "Déléguer des tâches enfants",
   "753d3f38ab7130b4": "Lister les tâches déléguées",
   "9294f2a7b3d25ff9": "Annuler des tâches déléguées",
   "60c9501df6c4b923": "Planifier une tâche",

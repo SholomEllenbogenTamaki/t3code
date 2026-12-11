@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SchemaTransformation from "effect/SchemaTransformation";
+import * as Struct from "effect/Struct";
 
 import { AuthMcpClientAccess } from "./auth.ts";
 import {
@@ -264,13 +265,6 @@ export const OrchestratorMcpTaskStatusInput = Schema.Struct({
 });
 export type OrchestratorMcpTaskStatusInput = typeof OrchestratorMcpTaskStatusInput.Type;
 
-export const OrchestratorMcpTaskCancelInput = Schema.Struct({
-  taskId: NodeId,
-  reason: Schema.optional(Schema.String.check(Schema.isMaxLength(2_000))),
-  clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
-});
-export type OrchestratorMcpTaskCancelInput = typeof OrchestratorMcpTaskCancelInput.Type;
-
 export const OrchestratorMcpTaskCancelResult = Schema.Struct({
   taskId: NodeId,
   status: Schema.Literals(["cancel_requested", "completed", "failed", "cancelled", "interrupted"]),
@@ -359,37 +353,7 @@ export const clampedPositiveInt = (maximum: number) =>
     ),
   );
 
-const ORCHESTRATOR_MCP_MAX_BATCH_TASKS = 50;
 const ORCHESTRATOR_MCP_MAX_CANCEL_TASKS = 1_000;
-
-const { task, target, title, role, isolation, runtimeMode, interactionMode } =
-  OrchestratorMcpDelegateTaskInput.fields;
-
-export const OrchestratorMcpDelegateTasksInput = Schema.Struct({
-  tasks: Schema.Array(
-    Schema.Struct({ task, target, title, role, isolation, runtimeMode, interactionMode }),
-  ).check(Schema.isMinLength(1), Schema.isMaxLength(ORCHESTRATOR_MCP_MAX_BATCH_TASKS)),
-  clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
-});
-export type OrchestratorMcpDelegateTasksInput = typeof OrchestratorMcpDelegateTasksInput.Type;
-
-const OrchestratorMcpBatchFailure = {
-  code: Schema.String,
-  message: Schema.String,
-};
-
-export const OrchestratorMcpDelegateTasksResult = Schema.Struct({
-  tasks: Schema.Array(
-    Schema.Struct({
-      index: NonNegativeInt,
-      taskId: NodeId,
-      status: OrchestratorMcpDelegatedTaskStatus,
-    }),
-  ),
-  failed: Schema.Array(Schema.Struct({ index: NonNegativeInt, ...OrchestratorMcpBatchFailure })),
-  next: Schema.optional(OrchestratorMcpRunningTaskNext),
-});
-export type OrchestratorMcpDelegateTasksResult = typeof OrchestratorMcpDelegateTasksResult.Type;
 
 export const OrchestratorMcpTaskListStatus = Schema.Literals([
   "open",
@@ -400,13 +364,6 @@ export const OrchestratorMcpTaskListStatus = Schema.Literals([
   "interrupted",
 ]);
 export type OrchestratorMcpTaskListStatus = typeof OrchestratorMcpTaskListStatus.Type;
-
-export const OrchestratorMcpTaskListInput = Schema.Struct({
-  status: Schema.optional(OrchestratorMcpTaskListStatus),
-  cursor: Schema.optional(NonNegativeInt),
-  limit: Schema.optional(clampedPositiveInt(200)).annotate({ description: "Default 50, max 200." }),
-});
-export type OrchestratorMcpTaskListInput = typeof OrchestratorMcpTaskListInput.Type;
 
 export const OrchestratorMcpTaskListItem = Schema.Struct({
   taskId: NodeId,
@@ -437,20 +394,23 @@ export const OrchestratorMcpTaskListResult = Schema.Struct({
 });
 export type OrchestratorMcpTaskListResult = typeof OrchestratorMcpTaskListResult.Type;
 
-export const OrchestratorMcpTaskCancelManyInput = Schema.Struct({
+export const OrchestratorMcpTaskCancelInput = Schema.Struct({
+  taskId: Schema.optional(NodeId),
   taskIds: Schema.optional(
     Schema.Array(NodeId).check(
       Schema.isMinLength(1),
       Schema.isMaxLength(ORCHESTRATOR_MCP_MAX_CANCEL_TASKS),
     ),
   ),
-  all: Schema.optional(
-    Schema.Literal(true).annotate({ description: "Every open task. Omit `taskIds`." }),
-  ),
-  reason: OrchestratorMcpTaskCancelInput.fields.reason,
+  all: Schema.optional(Schema.Literal(true).annotate({ description: "Every open task." })),
+  list: Schema.optional(Schema.Literal(true)),
+  status: Schema.optional(OrchestratorMcpTaskListStatus),
+  cursor: Schema.optional(NonNegativeInt),
+  limit: Schema.optional(clampedPositiveInt(200)),
+  reason: Schema.optional(Schema.String.check(Schema.isMaxLength(2_000))),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
 });
-export type OrchestratorMcpTaskCancelManyInput = typeof OrchestratorMcpTaskCancelManyInput.Type;
+export type OrchestratorMcpTaskCancelInput = typeof OrchestratorMcpTaskCancelInput.Type;
 
 export const OrchestratorMcpTaskCancelManyResult = Schema.Struct({
   matched: NonNegativeInt,
@@ -459,9 +419,20 @@ export const OrchestratorMcpTaskCancelManyResult = Schema.Struct({
   alreadyFinished: NonNegativeInt.annotate({
     description: "Ended before the stop; they keep their results.",
   }),
-  failed: Schema.Array(Schema.Struct({ taskId: NodeId, ...OrchestratorMcpBatchFailure })),
+  failed: Schema.Array(
+    Schema.Struct({ taskId: NodeId, code: Schema.String, message: Schema.String }),
+  ),
 });
 export type OrchestratorMcpTaskCancelManyResult = typeof OrchestratorMcpTaskCancelManyResult.Type;
+
+// One object, not a union: some MCP clients reject a root `anyOf` output schema. `taskId` gets the
+// one stop's result, `taskIds` or `all` the counts, `list` the list. Absent keys are not encoded,
+// so each mode keeps its own shape.
+export const OrchestratorMcpTaskCancelToolResult = Schema.Struct({
+  ...OrchestratorMcpTaskCancelResult.mapFields(Struct.map(Schema.optional)).fields,
+  ...OrchestratorMcpTaskCancelManyResult.mapFields(Struct.map(Schema.optional)).fields,
+  ...OrchestratorMcpTaskListResult.mapFields(Struct.map(Schema.optional)).fields,
+});
 
 export const OrchestratorMcpThreadListInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,

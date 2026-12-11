@@ -484,7 +484,7 @@ describe("orchestrator MCP toolkit", () => {
           runningFollowup.taskId,
           queuedFollowup.taskId,
         ]);
-        const listedCall = yield* invoke("task_list", {});
+        const listedCall = yield* invoke("task_cancel", { list: true });
         const listed = yield* decodeTaskListResult(listedCall.structuredContent).pipe(Effect.orDie);
         expect(listed.counts).toEqual({
           open: 2,
@@ -503,7 +503,7 @@ describe("orchestrator MCP toolkit", () => {
           workState: "result_available",
         });
         expect(listed.tasks[0]!.steps).toBeGreaterThan(0);
-        const openCall = yield* invoke("task_list", { status: "open" });
+        const openCall = yield* invoke("task_cancel", { list: true, status: "open" });
         const open = yield* decodeTaskListResult(openCall.structuredContent).pipe(Effect.orDie);
         expect(open.tasks.map((task) => task.taskId)).toEqual([
           runningFollowup.taskId,

@@ -24,8 +24,6 @@ import {
   type OrchestratorMcpCreatedThread,
   type OrchestratorMcpDelegateTaskInput,
   type OrchestratorMcpDelegateTaskResult,
-  type OrchestratorMcpDelegateTasksInput,
-  type OrchestratorMcpDelegateTasksResult,
   type OrchestratorMcpDeleteScheduledTaskInput,
   type OrchestratorMcpRequestSecretInput,
   type OrchestratorMcpRequestSecretResult,
@@ -37,9 +35,7 @@ import {
   type OrchestratorMcpTarget,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
-  type OrchestratorMcpTaskCancelManyInput,
   type OrchestratorMcpTaskCancelManyResult,
-  type OrchestratorMcpTaskListInput,
   type OrchestratorMcpTaskListItem,
   type OrchestratorMcpTaskListResult,
   type OrchestratorMcpUpdateScheduledTaskInput,
@@ -223,20 +219,17 @@ export interface OrchestratorMcpServiceShape {
   ) => Effect.Effect<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure>;
   readonly cancelTask: (
     scope: McpInvocationScope,
-    input: OrchestratorMcpTaskCancelInput,
+    input: OrchestratorMcpTaskCancelOneInput,
   ) => Effect.Effect<OrchestratorMcpTaskCancelResult, OrchestratorMcpFailure>;
-  readonly delegateTasks: (
-    scope: McpInvocationScope,
-    input: OrchestratorMcpDelegateTasksInput,
-  ) => Effect.Effect<OrchestratorMcpDelegateTasksResult, OrchestratorMcpFailure>;
-  /** Never acknowledges a result: rows carry no summaries. */
+  /** `task_cancel` with `list`. Never acknowledges a result: rows carry no summaries. */
   readonly listTasks: (
     scope: McpInvocationScope,
-    input: OrchestratorMcpTaskListInput,
+    input: OrchestratorMcpTaskCancelInput,
   ) => Effect.Effect<OrchestratorMcpTaskListResult, OrchestratorMcpFailure>;
+  /** `task_cancel` with `taskIds` or `all`. */
   readonly cancelTasks: (
     scope: McpInvocationScope,
-    input: OrchestratorMcpTaskCancelManyInput,
+    input: OrchestratorMcpTaskCancelInput,
   ) => Effect.Effect<OrchestratorMcpTaskCancelManyResult, OrchestratorMcpFailure>;
   readonly createThreads: (
     scope: McpInvocationScope,
@@ -906,9 +899,13 @@ function canExposeTaskRunResult(run: OrchestrationV2Run | undefined): run is Orc
   );
 }
 
-// Each stop and delegation writes under the parent thread's lock and shares one database.
+type OrchestratorMcpTaskCancelOneInput = Omit<
+  OrchestratorMcpTaskCancelInput,
+  "taskId" | "taskIds" | "all"
+> & { readonly taskId: NodeId };
+
+// Each stop writes under the parent thread's lock and shares one database.
 const BULK_CANCEL_CONCURRENCY = 8;
-const BULK_DELEGATE_CONCURRENCY = 4;
 const DEFAULT_TASK_LIST_LIMIT = 50;
 
 function isTerminalSubagentStatus(
@@ -3588,47 +3585,19 @@ const make = Effect.gen(function* () {
         status: "cancel_requested",
       };
     }),
-    delegateTasks: Effect.fn("OrchestratorMcpService.delegateTasks")(
-      function* (callerScope, input) {
-        yield* requireCapability(callerScope);
-        const scope = yield* requireThreadScope(callerScope, "delegate_tasks");
-        const key = yield* requestKey(input.clientRequestId);
-        // Each item is a whole `delegate_task`, so its checks, receipt and retry are that tool's.
-        const outcomes = yield* Effect.forEach(
-          input.tasks,
-          (request, index) =>
-            settleBatchItem(
-              service.delegateTask(scope, {
-                ...request,
-                mode: "async",
-                clientRequestId: batchItemKey(key, `delegate:${index}`),
-              }),
-            ),
-          { concurrency: BULK_DELEGATE_CONCURRENCY },
-        );
-        const tasks: Array<OrchestratorMcpDelegateTasksResult["tasks"][number]> = [];
-        const failed: Array<OrchestratorMcpDelegateTasksResult["failed"][number]> = [];
-        let wakes = false;
-        outcomes.forEach((outcome, index) => {
-          if (!outcome.ok) {
-            failed.push({ index, code: outcome.code, message: outcome.message });
-            return;
-          }
-          tasks.push({ index, taskId: outcome.value.taskId, status: outcome.value.status });
-          wakes ||= outcome.value.next !== undefined;
-        });
-        return {
-          tasks,
-          failed,
-          ...(wakes ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : {}),
-        } satisfies OrchestratorMcpDelegateTasksResult;
-      },
-    ),
     listTasks: Effect.fn("OrchestratorMcpService.listTasks")(function* (callerScope, input) {
       yield* requireCapability(callerScope);
-      const scope = yield* requireThreadScope(callerScope, "task_list");
+      const scope = yield* requireThreadScope(callerScope, "task_cancel");
+      if (input.taskId !== undefined || input.taskIds !== undefined || input.all !== undefined) {
+        return yield* failure(
+          "invalid_request",
+          "`list: true` stops nothing. Leave out `taskId`, `taskIds` and `all`.",
+        );
+      }
       // One read of the rows answers the counts; only the page's children are read after it.
-      const { subagents } = yield* loadThreadRecords(scope.thread.threadId, ["subagents"]);
+      const { subagents } = yield* loadThreadRecords(scope.thread.threadId, ["subagents"], {
+        omitSubagentPrompts: true,
+      });
       const tasks = ownedDelegatedTasks(subagents, scope.thread.threadId);
       const counts = { open: 0, completed: 0, failed: 0, cancelled: 0, interrupted: 0 };
       for (const task of tasks) {
@@ -3689,15 +3658,21 @@ const make = Effect.gen(function* () {
     }),
     cancelTasks: Effect.fn("OrchestratorMcpService.cancelTasks")(function* (callerScope, input) {
       yield* requireCapability(callerScope);
-      const scope = yield* requireThreadScope(callerScope, "task_cancel_many");
-      if ((input.all === true) === (input.taskIds !== undefined)) {
+      const scope = yield* requireThreadScope(callerScope, "task_cancel");
+      if (
+        input.taskId !== undefined ||
+        input.list !== undefined ||
+        (input.all === true) === (input.taskIds !== undefined)
+      ) {
         return yield* failure(
           "invalid_request",
-          "Pass `taskIds`, or `all: true` to stop every open task, not both.",
+          "Pass one of `taskId`, `taskIds`, or `all: true` to stop every open task.",
         );
       }
       // One read of the rows picks and checks the tasks, so an unknown id costs no lookup.
-      const { subagents } = yield* loadThreadRecords(scope.thread.threadId, ["subagents"]);
+      const { subagents } = yield* loadThreadRecords(scope.thread.threadId, ["subagents"], {
+        omitSubagentPrompts: true,
+      });
       const owned = new Map(
         ownedDelegatedTasks(subagents, scope.thread.threadId).map((task) => [task.id, task]),
       );

@@ -39,28 +39,11 @@ const handlers = {
     Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.cancelTask(scope, input);
-    }),
-  ),
-  delegate_tasks: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.delegateTasks(scope, input);
-    }),
-  ),
-  task_list: McpToolAccess.readsAsCaller((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.listTasks(scope, input);
-    }),
-  ),
-  task_cancel_many: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.cancelTasks(scope, input);
+      const { taskId, taskIds, all, list, reason, clientRequestId } = input;
+      if (list === true) return yield* service.listTasks(scope, input);
+      return taskId !== undefined && taskIds === undefined && all === undefined
+        ? yield* service.cancelTask(scope, { taskId, reason, clientRequestId })
+        : yield* service.cancelTasks(scope, input);
     }),
   ),
   t3_workflow_stop: McpToolAccess.writesThreads(

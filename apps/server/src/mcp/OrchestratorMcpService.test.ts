@@ -1486,101 +1486,6 @@ describe("OrchestratorMcpService provider resolution", () => {
     }),
   );
 
-  it.effect("starts each batch item as its own delegation and reports a failing item", () =>
-    Effect.gen(function* () {
-      const created = new Map<NodeId, ReturnType<typeof bulkTask>>();
-      const receipts = new Set<string>();
-      const requests = yield* Ref.make<ReadonlyArray<string>>([]);
-      const bulkTask = (index: number) => ({
-        id: NodeId.make(`node:mcp-bulk-delegate-${index}`),
-        threadId: parentThreadId,
-        runId: parentRunId,
-        parentNodeId,
-        origin: "app_owned",
-        providerInstanceId: codexInstanceId,
-        driver: "codex",
-        childThreadId,
-        model: "gpt-5.4",
-        status: "running",
-        result: null,
-      });
-      const dependencies = Layer.mergeAll(
-        NodeServices.layer,
-        NodeCrypto.layer,
-        Layer.mock(ThreadManagementService.ThreadManagementService)({
-          hasReceipt: (commandId) => Effect.sync(() => receipts.has(commandId)),
-          assertProviderInstanceEnabled: () => Effect.void,
-          isProviderInstanceEnabledForProject: () => Effect.succeed(true),
-          getThreadRecords: (threadId) =>
-            Effect.sync(() =>
-              threadId === parentThreadId
-                ? parentProjection([...created.values()])
-                : childProjection,
-            ),
-          delegatedTaskResultPending: () => Effect.succeed(false),
-          dispatch: (command) =>
-            Effect.gen(function* () {
-              if (command.type !== "delegated_task.request") return {} as never;
-              receipts.add(command.commandId);
-              const index = (yield* Ref.get(requests)).length;
-              yield* Ref.update(requests, (ids) => [...ids, command.commandId]);
-              const task = bulkTask(index);
-              created.set(task.id, task);
-              return {
-                sequence: 1,
-                storedEvents: [{ event: { type: "subagent.updated", payload: task } }],
-              } as never;
-            }),
-        }),
-        ServerSettings.layerTest(),
-        providerRegistryLayer([
-          providerSnapshot({
-            instanceId: codexInstanceId,
-            driver: ProviderDriverKind.make("codex"),
-            model: "gpt-5.4",
-          }),
-        ]),
-        adapterRegistryLayer([codexInstanceId]),
-        Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
-        Layer.mock(SecretRequests.SecretRequests)({}),
-        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-        Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-      );
-      yield* Effect.gen(function* () {
-        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-        const input = {
-          tasks: [
-            { task: "Fix lint in packages/a." },
-            {
-              task: "Fix lint in packages/b.",
-              target: { providerInstanceId: ProviderInstanceId.make("missing") },
-            },
-            { task: "Fix lint in packages/c." },
-          ],
-          clientRequestId: "lint-batch",
-        };
-        const result = yield* service.delegateTasks(scope, input);
-        assert.deepEqual(
-          result.tasks.map(({ index, status }) => ({ index, status })),
-          [
-            { index: 0, status: "running" },
-            { index: 2, status: "running" },
-          ],
-        );
-        assert.deepEqual(
-          result.failed.map(({ index, code }) => ({ index, code })),
-          [{ index: 1, code: "provider_unavailable" }],
-        );
-        assert.equal(result.next, ORCHESTRATOR_MCP_RUNNING_TASK_NEXT);
-        const firstRequests = yield* Ref.get(requests);
-        assert.equal(new Set(firstRequests).size, 2);
-        // A retry replays each accepted item under the same command id.
-        yield* service.delegateTasks(scope, input);
-        assert.sameMembers((yield* Ref.get(requests)).slice(2), [...firstRequests]);
-      }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(dependencies))));
-    }),
-  );
-
   it.effect.each([
     { name: "default", timeoutMs: undefined, budgetMs: 30_000 },
     { name: "capped", timeoutMs: 3_600_000, budgetMs: 45_000 },
@@ -4609,18 +4514,32 @@ describe("OrchestratorMcpService bulk task control", () => {
     readonly activity?: "starting" | "running";
     readonly items?: number;
     delivery?: "pending" | "disposed";
+    /** Runs in a linked environment. */
+    readonly remote?: true;
   }
+
+  const linkedEnvironmentId = EnvironmentId.make("environment:mcp-bulk-linked");
 
   const harness = (specs: ReadonlyArray<TaskSpec>) =>
     Effect.gen(function* () {
       const tasks = new Map(specs.map((spec) => [taskOf(spec.name), { ...spec }]));
       const byChild = new Map(specs.map((spec) => [childOf(spec.name), taskOf(spec.name)]));
       const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+      const remoteStops = yield* Ref.make<ReadonlyArray<NodeId>>([]);
       const row = (spec: TaskSpec, index: number) => ({
         id: taskOf(spec.name),
         threadId: parentThreadId,
         origin: "app_owned",
-        childThreadId: childOf(spec.name),
+        childThreadId: spec.remote === true ? null : childOf(spec.name),
+        ...(spec.remote === true
+          ? {
+              remoteChild: {
+                environmentId: linkedEnvironmentId,
+                threadId: childOf(spec.name),
+                label: "Linked",
+              },
+            }
+          : {}),
         title: spec.name,
         driver: "codex",
         model: "gpt-5.4",
@@ -4729,7 +4648,18 @@ describe("OrchestratorMcpService bulk task control", () => {
         }),
         Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
         Layer.mock(SecretRequests.SecretRequests)({}),
-        Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+        Layer.mock(RemoteDelegation.RemoteDelegation)({
+          runStatus: () => Effect.succeed("running"),
+          cancel: (_scope, task) =>
+            Ref.update(remoteStops, (ids) => [...ids, task.id]).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  tasks.get(task.id)!.status = "cancelled";
+                }),
+              ),
+              Effect.as({ taskId: task.id, status: "cancel_requested" as const }),
+            ),
+        }),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
       );
       const scope: McpInvocationScope = {
@@ -4756,7 +4686,7 @@ describe("OrchestratorMcpService bulk task control", () => {
           Effect.flatMap(body),
           Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))),
         );
-      return { scope, dispatched, stoppedThreads, run };
+      return { scope, dispatched, stoppedThreads, remoteStops, run };
     });
 
   it.effect("lists tasks with counts, a status filter and pages, and acknowledges none", () =>
@@ -4847,9 +4777,49 @@ describe("OrchestratorMcpService bulk task control", () => {
             failed: [],
           });
           assert.equal((yield* service.listTasks(scope, {})).counts.open, 0);
+          const ambiguous = yield* service
+            .cancelTasks(scope, { taskId: taskOf("one"), all: true })
+            .pipe(Effect.flip);
+          assert.equal(ambiguous.code, "invalid_request");
+          const listAndStop = yield* service
+            .listTasks(scope, { list: true, all: true })
+            .pipe(Effect.flip);
+          assert.equal(listAndStop.code, "invalid_request");
         }),
       );
       assert.sameMembers([...(yield* stoppedThreads)], [childOf("one"), childOf("two")]);
+    }),
+  );
+
+  it.effect("lists and stops a task in a linked environment beside a local one", () =>
+    Effect.gen(function* () {
+      const { scope, stoppedThreads, remoteStops, run } = yield* harness([
+        { name: "local", status: "running" },
+        { name: "far", status: "running", remote: true },
+      ]);
+      yield* run((service) =>
+        Effect.gen(function* () {
+          const listed = yield* service.listTasks(scope, {});
+          assert.equal(listed.counts.open, 2);
+          assert.deepInclude(listed.tasks[1], {
+            taskId: taskOf("far"),
+            status: "running",
+            workState: "working",
+            steps: null,
+            environmentId: linkedEnvironmentId,
+          });
+          const result = yield* service.cancelTasks(scope, { all: true });
+          assert.deepEqual(result, {
+            matched: 2,
+            cancelRequested: 2,
+            cancelled: 0,
+            alreadyFinished: 0,
+            failed: [],
+          });
+        }),
+      );
+      assert.deepEqual(yield* stoppedThreads, [childOf("local")]);
+      assert.deepEqual(yield* Ref.get(remoteStops), [taskOf("far")]);
     }),
   );
 

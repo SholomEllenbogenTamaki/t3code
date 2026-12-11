@@ -13,8 +13,6 @@ import {
   OrchestratorMcpCreateThreadsResult,
   OrchestratorMcpDelegateTaskInput,
   OrchestratorMcpDelegateTaskResult,
-  OrchestratorMcpDelegateTasksInput,
-  OrchestratorMcpDelegateTasksResult,
   OrchestratorMcpDeleteScheduledTaskInput,
   OrchestratorMcpDeleteScheduledTaskResult,
   OrchestratorMcpEnvironmentTarget,
@@ -26,11 +24,7 @@ import {
   OrchestratorMcpSaveScheduledTaskInput,
   OrchestratorMcpScheduleTaskResult,
   OrchestratorMcpTaskCancelInput,
-  OrchestratorMcpTaskCancelResult,
-  OrchestratorMcpTaskCancelManyInput,
-  OrchestratorMcpTaskCancelManyResult,
-  OrchestratorMcpTaskListInput,
-  OrchestratorMcpTaskListResult,
+  OrchestratorMcpTaskCancelToolResult,
   OrchestratorMcpTaskStatusInput,
   OrchestratorMcpThreadInterruptInput,
   OrchestratorMcpThreadInterruptResult,
@@ -126,56 +120,14 @@ const TaskStatusTool = Tool.make("task_status", {
 
 const TaskCancelTool = Tool.make("task_cancel", {
   description:
-    "Stop one delegated task by `taskId`. Stops its running and queued turns, its delegates, and its PR watches, including later runs in its child thread. A finished task keeps its result.",
+    "Stop one delegated task by `taskId`. Stops its running and queued turns, its delegates, and its PR watches, including later runs in its child thread. A finished task keeps its result. Many: `taskIds`, or `all:true` for every open one; returns counts and per-task failures. `list:true` stops nothing: lists your tasks with counts and progress.",
   parameters: OrchestratorMcpTaskCancelInput,
-  success: OrchestratorMcpTaskCancelResult,
+  success: OrchestratorMcpTaskCancelToolResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies,
 })
   .annotate(Tool.Title, "Cancel delegated task")
-  .annotate(Tool.Destructive, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
-
-const DelegateTasksTool = Tool.make("delegate_tasks", {
-  description:
-    "Start 10 to 50 child agents in one call, each its own async task as with `delegate_task`. Fewer than 10: one `delegate_task` each. Returns `taskId`s by index, and failures.",
-  parameters: OrchestratorMcpDelegateTasksInput,
-  success: OrchestratorMcpDelegateTasksResult,
-  failure: OrchestratorMcpFailure,
-  failureMode: "return",
-  dependencies,
-})
-  .annotate(Tool.Title, "Delegate child tasks")
-  .annotate(Tool.Destructive, true)
-  .annotate(Tool.OpenWorld, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
-
-const TaskListTool = Tool.make("task_list", {
-  description:
-    "List delegated tasks you started, oldest first, with `counts` per status. Filter by `status`; page with `cursor`. `steps` and `lastActivityAt` show progress. Does not mark results delivered.",
-  parameters: OrchestratorMcpTaskListInput,
-  success: OrchestratorMcpTaskListResult,
-  failure: OrchestratorMcpFailure,
-  failureMode: "return",
-  dependencies,
-})
-  .annotate(Tool.Title, "List delegated tasks")
-  .annotate(Tool.Readonly, true)
-  .annotate(Tool.Destructive, false)
-  .annotate(Tool.Idempotent, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
-
-const TaskCancelManyTool = Tool.make("task_cancel_many", {
-  description:
-    "Stop many delegated tasks: `taskIds`, or `all:true` for every open one. Each stops as with `task_cancel`. Returns counts and per-task failures.",
-  parameters: OrchestratorMcpTaskCancelManyInput,
-  success: OrchestratorMcpTaskCancelManyResult,
-  failure: OrchestratorMcpFailure,
-  failureMode: "return",
-  dependencies,
-})
-  .annotate(Tool.Title, "Cancel delegated tasks")
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
@@ -434,9 +386,6 @@ export const OrchestratorToolkit = Toolkit.make(
   DelegateTaskTool,
   TaskStatusTool,
   TaskCancelTool,
-  DelegateTasksTool,
-  TaskListTool,
-  TaskCancelManyTool,
   WorkflowStopTool,
   BackgroundWaitTool,
   ScheduleTaskTool,

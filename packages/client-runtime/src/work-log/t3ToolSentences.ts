@@ -513,23 +513,6 @@ const T3_TOOL_SENTENCES: ReadonlyMap<string, T3ToolSentence> = new Map<string, T
     },
   ],
   [
-    "Delegate\nDelegating\nDelegated\nchild tasks",
-    {
-      detail: ({ status }: { status: string }) =>
-        msg`${select(
-          { status },
-          {
-            inProgress: "Delegating child tasks",
-            completed: "Delegated child tasks",
-            failed: "Failed to delegate child tasks",
-            declined: "Declined to delegate child tasks",
-            stopped: "Stopped delegating child tasks",
-            other: "Delegating child tasks",
-          },
-        )}`,
-    },
-  ],
-  [
     "List\nListing\nListed\ndelegated tasks",
     {
       detail: ({ status }: { status: string }) =>

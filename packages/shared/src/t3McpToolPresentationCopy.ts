@@ -36,7 +36,6 @@ const DISPLAY_NAMES: ReadonlyMap<string, string> = new Map([
   ["Delegate a child task", msg("Delegate a child task")],
   ["Get delegated task status", msg("Get delegated task status")],
   ["Cancel a delegated task", msg("Cancel a delegated task")],
-  ["Delegate child tasks", msg("Delegate child tasks")],
   ["List delegated tasks", msg("List delegated tasks")],
   ["Cancel delegated tasks", msg("Cancel delegated tasks")],
   ["Schedule a task", msg("Schedule a task")],
