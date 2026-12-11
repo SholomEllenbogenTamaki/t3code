@@ -1,3 +1,4 @@
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Batch item keys need a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
