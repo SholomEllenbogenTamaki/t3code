@@ -2119,6 +2119,7 @@ const make = Effect.gen(function* () {
     }
     const { subagents } = yield* loadThreadRecords(scope.thread.threadId, ["subagents"], {
       omitSettledSubagents: true,
+      omitSubagentPrompts: true,
     });
     const open = subagents.filter(
       (task) =>
