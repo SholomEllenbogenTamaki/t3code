@@ -536,6 +536,10 @@ const attachClient = Effect.fn("orchestrationScale.attachClient")(function* (
     requestCompletionMarker: true,
     omitIdleSubagents: true,
     omitOlderSettled: true,
+    // The opt-ins packages/client-runtime/src/state/shell.ts sends, so bytes match the web app's.
+    compactShell: true,
+    compactIds: true,
+    acceptShellDeltas: true,
   }).pipe(
     Stream.runForEach((item) =>
       item.kind === "synchronized" ? Deferred.succeed(shellReady, undefined) : Effect.void,
@@ -553,6 +557,11 @@ const attachClient = Effect.fn("orchestrationScale.attachClient")(function* (
       acceptCompactTurnItems: true,
       acceptCompactIds: true,
       acceptDedupedBodies: true,
+      // The rest of what packages/client-runtime/src/state/threads.ts sends.
+      acceptDeferredTurns: true,
+      acceptPrunedOffWindowMessages: true,
+      acceptTextDeltas: true,
+      acceptCompactItemBodies: true,
     }).pipe(
       Stream.runForEach((item) => Effect.sync(() => onParentItem(encodeJson(item)))),
       Effect.ignore,
@@ -1409,6 +1418,8 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
     Effect.ignore,
   );
   yield* Effect.sleep(Duration.seconds(3));
+  // Continuations after a restart are only in the log; nothing above read it since.
+  yield* events.refresh;
   const finalPrompts = promptsBeforeRestart + (yield* agent.state).prompts.length;
   const completions = [...events.children.values()].filter((child) => child.end === "done").length;
   const wakeTurns = Math.max(0, finalPrompts - harnessPrompts);
