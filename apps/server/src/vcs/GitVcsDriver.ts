@@ -2315,7 +2315,17 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
 
     copyCheckpointRef: Effect.fn("GitVcsDriver.checkpoints.copyCheckpointRef")(function* (input) {
       const commit = yield* resolveCheckpointCommit(input.cwd, input.fromCheckpointRef);
-      if (commit === null || (yield* listSubmodules(input.cwd)).length > 0) return false;
+      if (commit === null) return false;
+      // `submodule foreach` runs a shell script; a repository without .gitmodules has none to list.
+      const topLevel = (yield* execute({
+        operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
+        cwd: input.cwd,
+        args: ["rev-parse", "--show-toplevel"],
+      })).stdout.replace(/\n$/, "");
+      const mayHaveSubmodules = yield* fileSystem
+        .exists(path.join(topLevel, ".gitmodules"))
+        .pipe(Effect.orElseSucceed(() => true));
+      if (mayHaveSubmodules && (yield* listSubmodules(input.cwd)).length > 0) return false;
       return yield* execute({
         operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
         cwd: input.cwd,
