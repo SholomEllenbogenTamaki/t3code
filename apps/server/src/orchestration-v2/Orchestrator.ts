@@ -465,7 +465,7 @@ export interface OrchestratorV2DispatchResult {
   readonly replayed?: true;
 }
 
-export interface DelegatedTaskCancel<E, R, A, E2, R2> {
+export interface DelegatedTaskCancel<E, R, A = never, E2 = never, R2 = never> {
   readonly taskId: NodeId;
   readonly command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.stop" }>;
   readonly stopDescendants: (
@@ -503,7 +503,7 @@ export interface OrchestratorV2Shape {
    * stops on its own lock, several at once; `afterStop` then runs each task's parent commands in
    * order, still under that hold. One task's failure leaves the others alone.
    */
-  readonly cancelDelegatedTasks: <E, R, A, E2, R2>(input: {
+  readonly cancelDelegatedTasks: <E, R, A = never, E2 = never, R2 = never>(input: {
     readonly parentThreadId: ThreadId;
     readonly tasks: ReadonlyArray<DelegatedTaskCancel<E, R, A, E2, R2>>;
   }) => Effect.Effect<
@@ -2283,6 +2283,49 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ? undefined
       : projection.messages.find((candidate) => candidate.id === delivery.messageId);
 
+  // A queued wake's message keeps the tasks it was created with: each result merged in while it
+  // waits is recorded on its run's delivery alone, and the message is written once, as it starts.
+  const queuedWakeTaskIds = (
+    projection: Pick<OrchestrationV2ThreadProjection, "runs">,
+    message: Pick<OrchestrationV2ConversationMessage, "id" | "delegatedCompletion">,
+  ) => {
+    const ownership = message.delegatedCompletion;
+    if (ownership === undefined) return undefined;
+    const delivery = projection.runs.find((run) => run.id === ownership.parentRunId)
+      ?.delegatedCompletion?.delivery;
+    return delivery?.messageId === message.id && delivery.generation === ownership.generation
+      ? delivery.taskIds
+      : ownership.taskIds;
+  };
+
+  /** The queued wake's message as it starts, or undefined when it is already current. */
+  const currentQueuedWakeMessage = Effect.fnUntraced(function* (
+    threadId: ThreadId,
+    message: OrchestrationV2ConversationMessage,
+  ) {
+    const ownership = message.delegatedCompletion;
+    if (ownership === undefined) return undefined;
+    const parentRun = yield* projectionStore.getRun(threadId, ownership.parentRunId);
+    const taskIds = queuedWakeTaskIds(
+      { runs: parentRun === undefined ? [] : [parentRun] },
+      message,
+    );
+    if (
+      taskIds === undefined ||
+      (taskIds.length === ownership.taskIds.length &&
+        taskIds.every((taskId, index) => ownership.taskIds[index] === taskId))
+    )
+      return undefined;
+    const { subagents } = yield* projectionStore.getThreadRecords(threadId, ["subagents"], {
+      subagentIds: taskIds,
+    });
+    return {
+      ...message,
+      text: delegatedCompletionWakeDetail(taskIds, subagents),
+      delegatedCompletion: { ...ownership, taskIds },
+    };
+  });
+
   const isUnobservedAcknowledgement = (
     command: OrchestrationV2ServerCommand,
   ): command is Extract<
@@ -2292,17 +2335,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command.type === "delegated_task.completion-delivery.acknowledge" &&
     command.observedByRunId === null;
 
-  /** Parent run and wake message events that commit a planDelegatedCompletionDelivery result. */
+  /** The parent run event that commits a planDelegatedCompletionDelivery result. */
   const delegatedCompletionPlanEvents = (
     threadId: ThreadId,
-    plan: {
-      readonly parentRun: OrchestrationV2Run | undefined;
-      readonly message: OrchestrationV2ThreadProjection["messages"][number] | undefined;
-    },
+    plan: { readonly parentRun: OrchestrationV2Run | undefined },
     threadProviderInstanceId: ProviderInstanceId,
     occurredAt: DateTime.Utc,
-  ): ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">> => [
-    ...(plan.parentRun === undefined
+  ): ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">> =>
+    plan.parentRun === undefined
       ? []
       : [
           {
@@ -2314,21 +2354,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             occurredAt,
             payload: plan.parentRun,
           },
-        ]),
-    ...(plan.message === undefined
-      ? []
-      : [
-          {
-            type: "message.updated" as const,
-            threadId,
-            ...(plan.message.runId === null ? {} : { runId: plan.message.runId }),
-            ...(plan.message.nodeId === null ? {} : { nodeId: plan.message.nodeId }),
-            providerInstanceId: plan.parentRun?.providerInstanceId ?? threadProviderInstanceId,
-            occurredAt,
-            payload: plan.message,
-          },
-        ]),
-  ];
+        ];
 
   /** The parent records `planDelegatedCompletionDelivery` reads for one task: its run, and the queued wake's message, run and tasks. */
   const readDelegatedCompletionPlanRecords =
@@ -2832,6 +2858,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             providerInstanceId: storedQueuedRun.providerInstanceId,
             occurredAt: now,
             payload: { ...currentWake, updatedAt: now },
+          },
+        ]);
+        const runId = storedQueuedRun.id;
+        projection = yield* readCommandProjection(threadId, recentRuns);
+        storedQueuedRun = projection.runs.find((run) => run.id === runId);
+      }
+      const startingWake =
+        storedQueuedRun === undefined
+          ? undefined
+          : projection.messages.find((message) => message.id === storedQueuedRun?.userMessageId);
+      const currentWakeMessage =
+        startingWake === undefined
+          ? undefined
+          : yield* currentQueuedWakeMessage(threadId, startingWake);
+      if (storedQueuedRun !== undefined && currentWakeMessage !== undefined) {
+        const now = yield* DateTime.now;
+        yield* writeSystemEvents([
+          {
+            type: "message.updated",
+            threadId,
+            runId: storedQueuedRun.id,
+            ...(storedQueuedRun.rootNodeId === null ? {} : { nodeId: storedQueuedRun.rootNodeId }),
+            providerInstanceId: storedQueuedRun.providerInstanceId,
+            occurredAt: now,
+            payload: { ...currentWakeMessage, updatedAt: now },
           },
         ]);
         const runId = storedQueuedRun.id;
@@ -4272,32 +4323,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
         return parentRun.id;
       }
-      const message = completionDeliveryMessage(deliveryProjection, delivery);
-      if (message !== undefined) {
-        const { subagents: remainingTasks } = yield* loadProjectionForCommand(
-          command,
-          ["subagents"],
-          { subagentIds: remainingTaskIds },
-        );
-        yield* emitEvent({
-          type: "message.updated",
-          threadId: command.parentThreadId,
-          runId: deliveryRun.id,
-          ...(deliveryRun.rootNodeId === null ? {} : { nodeId: deliveryRun.rootNodeId }),
-          providerInstanceId: deliveryRun.providerInstanceId,
-          occurredAt: now,
-          payload: {
-            ...message,
-            text: delegatedCompletionWakeDetail(remainingTaskIds, remainingTasks),
-            delegatedCompletion: {
-              parentRunId: parentRun.id,
-              generation: delivery.generation,
-              taskIds: remainingTaskIds,
-            },
-            updatedAt: now,
-          },
-        });
-      }
+      // The waiting wake's message is written as it starts, from the delivery above.
     }
     return parentRun.id;
   });
@@ -12123,21 +12149,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         payload: completionPlan.parentRun,
       });
     }
-    if (completionPlan.message !== undefined) {
-      yield* emitEvent({
-        type: "message.updated",
-        threadId: command.parentThreadId,
-        ...(completionPlan.message.runId === null ? {} : { runId: completionPlan.message.runId }),
-        ...(completionPlan.message.nodeId === null
-          ? {}
-          : { nodeId: completionPlan.message.nodeId }),
-        providerInstanceId:
-          completionPlan.parentRun?.providerInstanceId ??
-          parentProjection.thread.providerInstanceId,
-        occurredAt: now,
-        payload: completionPlan.message,
-      });
-    }
     return completionPlan.parentRun?.id;
   });
 
@@ -13748,7 +13759,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         now,
         cancelQueuedDelivery: false,
         ...(disposes === "wake"
-          ? { interruptedWakeTaskIds: queuedMessage.delegatedCompletion.taskIds }
+          ? {
+              interruptedWakeTaskIds:
+                queuedWakeTaskIds(projection, queuedMessage) ??
+                queuedMessage.delegatedCompletion.taskIds,
+            }
           : {}),
       });
     }
@@ -16608,7 +16623,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return {
         task: input.updatedTask,
         parentRun: undefined,
-        message: undefined,
         offer: false,
       };
     }
@@ -16628,7 +16642,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
         },
         parentRun: undefined,
-        message: undefined,
         offer: false,
       };
     }
@@ -16640,7 +16653,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return {
         task: input.updatedTask,
         parentRun: undefined,
-        message: undefined,
         offer: false,
       };
     }
@@ -16650,7 +16662,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (delivery !== null) {
       if (deliveryRun?.status === "queued" && deliveryRun.userMessageId === delivery.messageId) {
         const taskIds = Array.from(new Set([...delivery.taskIds, input.task.id]));
-        const message = completionDeliveryMessage(input.parentProjection, delivery);
         const nextCohort = {
           ...cohort!,
           delivery: {
@@ -16670,24 +16681,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...input.parentRun,
             delegatedCompletion: nextCohort,
           },
-          message:
-            message === undefined
-              ? undefined
-              : {
-                  ...message,
-                  text: delegatedCompletionWakeDetail(
-                    taskIds,
-                    input.parentProjection.subagents.map((task) =>
-                      task.id === input.updatedTask.id ? input.updatedTask : task,
-                    ),
-                  ),
-                  delegatedCompletion: {
-                    parentRunId: input.parentRun.id,
-                    generation: delivery.generation,
-                    taskIds,
-                  },
-                  updatedAt: input.now,
-                },
+          // The waiting wake's message is written as it starts; see queuedWakeTaskIds.
           offer: false,
         };
       }
@@ -16702,7 +16696,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             },
           },
           parentRun: undefined,
-          message: undefined,
           offer: false,
         };
       }
@@ -16726,7 +16719,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...input.parentRun,
           delegatedCompletion: nextCohort,
         },
-        message: undefined,
         offer: true,
       };
     }
@@ -16763,7 +16755,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...input.parentRun,
         delegatedCompletion: nextCohort,
       },
-      message: undefined,
       offer: true,
     };
   });
@@ -19427,9 +19418,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const cancelDelegatedTasks = Effect.fn("Orchestrator.cancelDelegatedTasks")(function* <
     E,
     R,
-    A,
-    E2,
-    R2,
+    A = never,
+    E2 = never,
+    R2 = never,
   >(input: {
     readonly parentThreadId: ThreadId;
     readonly tasks: ReadonlyArray<DelegatedTaskCancel<E, R, A, E2, R2>>;
