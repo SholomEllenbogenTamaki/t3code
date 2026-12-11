@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointId,
@@ -65,6 +66,7 @@ const makeWorker = (
   const observer = RunFinalization.layerObserver.pipe(
     Layer.provide(
       Layer.mergeAll(
+        NodeServices.layer,
         projections,
         Layer.mock(ProjectService.ProjectService)({}),
         Layer.mock(ProjectEnrichment.ProjectEnrichmentService)({}),
