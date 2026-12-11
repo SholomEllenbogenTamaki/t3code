@@ -26,11 +26,12 @@ import * as ProjectionStore from "./ProjectionStore.ts";
  * away when its scheduled task fires again after expiry (Codex's cache never expires). Timers
  * live in memory, so a restart skips compactions still waiting.
  */
-export const make = Effect.gen(function* () {
+export const makeWithScheduledTaskLookup = Effect.fn(
+  "IdleCompactionService.makeWithScheduledTaskLookup",
+)(function* (findSettled: ScheduledTaskService.ScheduledTaskService["Service"]["findSettled"]) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const settings = yield* ServerSettings.ServerSettingsService;
-  const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
 
   /** When the scheduled task that sent this run fires again in the same session, or null. */
   const nextScheduledRunMs = Effect.fn("IdleCompactionService.nextScheduledRunMs")(function* (
@@ -41,7 +42,7 @@ export const make = Effect.gen(function* () {
       userMessageId,
     );
     if (message?.scheduledTaskId === undefined) return null;
-    const task = yield* scheduledTasks.findSettled(message.scheduledTaskId);
+    const task = yield* findSettled(message.scheduledTaskId);
     if (
       task === null ||
       !task.enabled ||
@@ -182,4 +183,9 @@ export const make = Effect.gen(function* () {
     );
   });
   return { start };
+});
+
+export const make = Effect.gen(function* () {
+  const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
+  return yield* makeWithScheduledTaskLookup(scheduledTasks.findSettled);
 });

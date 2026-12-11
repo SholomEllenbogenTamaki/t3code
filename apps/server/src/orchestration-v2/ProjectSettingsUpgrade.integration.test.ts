@@ -1,14 +1,15 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { assert, it } from "@effect/vitest";
 import { ProjectId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import { FetchHttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
@@ -19,13 +20,17 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as SourceControlBuiltInDrivers from "../sourceControl/builtInDrivers.ts";
+import * as ServerSourceControlHost from "../sourceControl/ServerSourceControlHost.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
@@ -119,64 +124,77 @@ const unusedEnrichment = {
 };
 
 const layerRuntime = (dbPath: string) => {
-  const layerPlatform = Layer.merge(
-    Layer.mergeAll(NodeServices.layer, NodeCrypto.layer),
-    Layer.mock(SourceControlProviderRegistry.SourceControlProviderRegistry)({
-      resolveLink: () => Effect.die("unused"),
-    }),
-  );
+  const layerBasePlatform = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
   const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
     prefix: "t3-project-upgrade-",
   });
-  const layerCheckpointStore = CheckpointStore.layer.pipe(
-    Layer.provide(
-      VcsDriverRegistry.layer.pipe(
-        Layer.provide(VcsProcess.layer),
-        Layer.provide(layerServerConfig),
-        Layer.provide(layerPlatform),
-      ),
-    ),
+  const layerSettings = ServerSettings.layerTest();
+  const layerVcsProcess = VcsProcess.layer.pipe(
+    Layer.provide(layerServerConfig),
+    Layer.provide(layerBasePlatform),
   );
+  const layerVcsDriverRegistry = VcsDriverRegistry.layer.pipe(
+    Layer.provide(layerVcsProcess),
+    Layer.provide(layerServerConfig),
+    Layer.provide(layerBasePlatform),
+  );
+  const layerGitVcsDriver = GitVcsDriver.layer.pipe(
+    Layer.provide(layerVcsProcess),
+    Layer.provide(layerBasePlatform),
+  );
+  const layerSourceControl = SourceControlProviderRegistry.layer.pipe(
+    Layer.provide(SourceControlBuiltInDrivers.layer),
+    Layer.provide(ServerSourceControlHost.layer),
+    Layer.provide(layerVcsDriverRegistry),
+    Layer.provide(layerVcsProcess),
+    Layer.provide(layerGitVcsDriver),
+    Layer.provide(layerServerConfig),
+    Layer.provide(layerSettings),
+    Layer.provide(FeatureFlags.layer),
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(ProcessRunner.layer),
+    Layer.provide(layerBasePlatform),
+  );
+  const layerGitWorkflow = GitWorkflow.layerGitOnly.pipe(
+    Layer.provide(layerGitVcsDriver),
+    Layer.provide(layerVcsDriverRegistry),
+    Layer.provide(layerBasePlatform),
+  );
+  const layerCheckpointStore = CheckpointStore.layer.pipe(Layer.provide(layerVcsDriverRegistry));
   return Layer.mergeAll(
     RuntimeLayer.layer.pipe(Layer.provide(RuntimeLayer.layerProjectService)),
     RuntimeLayer.layerProjectService,
   ).pipe(
     Layer.provide(
-      Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+      Layer.succeed(ProjectEnrichmentService.ProjectEnrichmentService, {
         peek: () => Effect.succeed(unusedEnrichment),
+        request: () => Effect.void,
         getAvailable: () => Effect.succeed(unusedEnrichment),
+        readRepositoryIdentity: () => Effect.succeed(null),
+        refreshRepositoryIdentity: () => Effect.succeed(null),
         invalidate: () => Effect.void,
+        subscribeChanges: Effect.never,
       }),
     ),
-    Layer.provide(
-      Layer.mock(WorkspacePaths.WorkspacePaths)({
-        normalizeWorkspaceRoot: (workspaceRoot) => Effect.succeed(workspaceRoot),
-      }),
-    ),
+    Layer.provide(WorkspacePaths.layer),
     Layer.provide(McpSessionRegistryTestkit.layer),
     Layer.provide(McpProviderSessions.layer),
     Layer.provideMerge(SqlitePersistence.layerFromPath(dbPath)),
     Layer.provide(layerCheckpointStore),
-    Layer.provide(layerServerConfig),
-    Layer.provide(ServerSettings.layerTest()),
+    Layer.provide(layerSettings),
     Layer.provide(ModelManifest.layerTest),
+    Layer.provide(ProviderInstanceRegistry.layerEmpty),
+    Layer.provide(layerGitWorkflow),
+    Layer.provide(layerVcsProcess),
     Layer.provide(
-      Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
-        getInstance: () => Effect.undefined,
-        listInstances: Effect.succeed([]),
-        listUnavailable: Effect.succeed([]),
-        streamChanges: Stream.empty,
-        subscribeChanges: Effect.never,
+      Layer.succeed(ProjectSetupScriptRunner.ProjectSetupScriptRunner, {
+        runForThread: () => Effect.succeed({ status: "no-script" }),
       }),
     ),
-    Layer.provide(
-      Layer.mock(GitWorkflow.GitWorkflowService)({
-        pruneWorktrees: () => Effect.void,
-      }),
-    ),
-    Layer.provide(Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({})),
     Layer.provide(layerNoTaskFolders),
-    Layer.provide(layerPlatform),
+    Layer.provide(layerSourceControl),
+    Layer.provide(layerServerConfig),
+    Layer.provide(layerBasePlatform),
   );
 };
 

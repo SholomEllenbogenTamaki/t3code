@@ -1,110 +1,161 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import {
-  ThreadId,
-  type OrchestrationV2ThreadShell,
-  type OrchestrationV2ServerCommand,
-} from "@t3tools/contracts";
+import { CommandId, ProjectId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
-import * as Stream from "effect/Stream";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
 
+import * as ServerConfig from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
-import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
-import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as WorktreeBranchSync from "./WorktreeBranchSync.ts";
 
-it.effect.each([true])(
-  "reconciles shared worktree branches without changing root checkouts or detached HEADs, conflict=%s",
-  (conflict) => {
-    const reconciled = Deferred.makeUnsafe<void>();
-    const commands: OrchestrationV2ServerCommand[] = [];
-    const thread = (id: string, branch: string, worktreePath: string | null) =>
-      ({ id: ThreadId.make(id), branch, worktreePath }) as OrchestrationV2ThreadShell;
-    const snapshot = {
-      schemaVersion: 2,
-      snapshotSequence: 0,
-      threads: [
-        thread("generated", "t3/unify-converter-branches", "/worktree"),
-        thread("shared", "t3/bfc349ae", "/link/worktree"),
-        thread("current", "union", "/worktree"),
-        thread("root", "main", null),
-        thread("other", "feature", "/other"),
-      ],
-      archivedThreads: [thread("archived", "t3/bfc349ae", "/worktree")],
-    };
-    return Effect.gen(function* () {
-      yield* Layer.build(WorktreeBranchSync.layer);
-      yield* Deferred.await(reconciled);
-      assert.deepEqual(
-        commands.map((command) => {
-          assert.equal(command.type, "thread.metadata.update");
-          if (command.type !== "thread.metadata.update") throw new Error("Unexpected command");
-          return [
-            command.threadId,
-            command.branch,
-            command.expectedBranch,
-            command.expectedWorktreePath,
-          ];
-        }),
-        [
-          ["generated", "union", "t3/unify-converter-branches", "/worktree"],
-          ["shared", "union", "t3/bfc349ae", "/link/worktree"],
-          ["archived", "union", "t3/bfc349ae", "/worktree"],
-        ],
-      );
-    }).pipe(
-      Effect.provide(
-        Layer.mergeAll(
-          FileSystem.layerNoop({
-            realPath: (path) => Effect.succeed(path === "/link/worktree" ? "/worktree" : path),
-          }),
-          Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getThreadWorktreePaths: () =>
-              Effect.succeed(
-                [...snapshot.threads, ...snapshot.archivedThreads].flatMap((thread) =>
-                  thread.worktreePath === null
-                    ? []
-                    : [{ threadId: thread.id, worktreePath: thread.worktreePath }],
+const projectId = ProjectId.make("project:branch-sync");
+const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+
+it.effect(
+  "reconciles shared worktree branches across symlinks and archives without changing root or other checkouts",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-worktree-branch-sync-" });
+        const worktreeDir = path.join(root, "worktree");
+        const linkDir = path.join(root, "link-worktree");
+        const otherDir = path.join(root, "other");
+        yield* fs.makeDirectory(worktreeDir, { recursive: true });
+        yield* fs.makeDirectory(otherDir, { recursive: true });
+        yield* fs.symlink(worktreeDir, linkDir);
+        const realWorktreeDir = yield* fs.realPath(worktreeDir);
+
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        for (const args of [
+          ["init", "-b", "union"],
+          ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", "init"],
+        ]) {
+          yield* driver.execute({ operation: "test.initRepo", cwd: realWorktreeDir, args });
+        }
+
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const createThread = (id: string, branch: string, worktreePath: string | null) =>
+          orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${id}`),
+            threadId: ThreadId.make(id),
+            projectId,
+            title: id,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch,
+            worktreePath,
+            createdBy: "user",
+            creationSource: "web",
+          });
+
+        yield* createThread("generated", "t3/unify-converter-branches", realWorktreeDir);
+        yield* createThread("shared", "t3/bfc349ae", linkDir);
+        yield* createThread("current", "union", realWorktreeDir);
+        yield* createThread("root", "main", null);
+        yield* createThread("other", "feature", otherDir);
+        yield* createThread("archived", "t3/bfc349ae", realWorktreeDir);
+        yield* orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("archive:archived"),
+          threadId: ThreadId.make("archived"),
+        });
+
+        const updatesDone = yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter((event) => event.type === "thread.metadata-updated"),
+          Stream.take(3),
+          Stream.runCollect,
+          Effect.forkScoped,
+        );
+        const reconciled = yield* Deferred.make<void>();
+        yield* Layer.build(
+          WorktreeBranchSync.layer.pipe(
+            Layer.provide(
+              VcsStatusBroadcaster.layerTestWith({
+                streamBranchChanges: Stream.fromIterable([null, "t3/bfc349ae", "union"]).pipe(
+                  Stream.map((refName) => ({ cwd: realWorktreeDir, refName })),
+                  Stream.ensuring(Deferred.succeed(reconciled, undefined)),
                 ),
-              ),
-          }),
-          Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
-            streamBranchChanges: Stream.fromIterable([null, "t3/bfc349ae", "union"]).pipe(
-              Stream.map((refName) => ({
-                cwd: "/worktree",
-                refName,
-              })),
-              Stream.ensuring(Deferred.succeed(reconciled, undefined)),
-            ),
-          }),
-          Layer.mock(GitWorkflowService.GitWorkflowService)({
-            currentBranch: () => Effect.succeed("union"),
-          }),
-          Layer.mock(ThreadManagement.ThreadManagementService)({
-            getShellSnapshot: () => Effect.succeed(snapshot),
-            dispatch: (command) =>
-              Effect.gen(function* () {
-                commands.push(command);
-                if (
-                  command.type === "thread.metadata.update" &&
-                  command.threadId === ThreadId.make("generated") &&
-                  conflict
-                ) {
-                  return yield* new Orchestrator.OrchestratorDispatchError({
-                    commandId: command.commandId,
-                    commandType: command.type,
-                    cause: "Thread moved before branch metadata could be applied.",
-                  });
-                }
-                return { sequence: commands.length, storedEvents: [] };
               }),
-          }),
-        ),
+            ),
+          ),
+        );
+        yield* Deferred.await(reconciled);
+        yield* Fiber.join(updatesDone);
+
+        const branchOf = (id: string) =>
+          projections.getThreadShell(ThreadId.make(id)).pipe(Effect.map((shell) => shell?.branch));
+
+        assert.deepEqual(
+          {
+            generated: yield* branchOf("generated"),
+            shared: yield* branchOf("shared"),
+            current: yield* branchOf("current"),
+            root: yield* branchOf("root"),
+            other: yield* branchOf("other"),
+            archived: yield* branchOf("archived"),
+          },
+          {
+            generated: "union",
+            shared: "union",
+            current: "union",
+            root: "main",
+            other: "feature",
+            archived: "union",
+          },
+        );
+      }),
+    ).pipe(
+      Effect.provide(
+        (() => {
+          const layerPlatform = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+          const layerReplay = ProviderReplayHarness.layerWithRegistry(
+            { name: "worktree-branch-sync" },
+            ProviderAdapterRegistry.layerFromAdapters([]),
+            { runEffectWorker: false },
+          );
+          const layerVcsServerConfig = ServerConfig.layerTest(process.cwd(), {
+            prefix: "t3-branch-sync-vcs-",
+          }).pipe(Layer.provide(layerPlatform));
+          const layerVcsProcess = VcsProcess.layer.pipe(
+            Layer.provide(layerVcsServerConfig),
+            Layer.provide(layerPlatform),
+          );
+          const layerGitDriver = GitVcsDriver.layer.pipe(
+            Layer.provide(layerVcsProcess),
+            Layer.provide(layerVcsServerConfig),
+            Layer.provide(layerPlatform),
+          );
+          const layerVcsRegistry = VcsDriverRegistry.layer.pipe(
+            Layer.provide(layerVcsProcess),
+            Layer.provide(layerVcsServerConfig),
+            Layer.provide(layerPlatform),
+          );
+          const layerGitWorkflow = GitWorkflowService.layerGitOnly.pipe(
+            Layer.provide(layerGitDriver),
+            Layer.provide(layerVcsRegistry),
+            Layer.provide(layerPlatform),
+          );
+          return Layer.mergeAll(layerReplay, layerGitDriver, layerGitWorkflow, layerPlatform);
+        })(),
       ),
-    );
-  },
+    ),
 );

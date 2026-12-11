@@ -67,13 +67,7 @@ const layerRegistry = ProviderAdapterRegistry.layerFromProviderInstanceRegistry.
 const openOn = Effect.fn("openOn")(function* (instance: ProviderInstance) {
   const registry = yield* Effect.service(ProviderAdapterRegistry.ProviderAdapterRegistryV2).pipe(
     Effect.provide(
-      layerRegistry.pipe(
-        Layer.provide(
-          Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
-            getInstance: () => Effect.succeed(instance),
-          }),
-        ),
-      ),
+      layerRegistry.pipe(Layer.provide(ProviderInstanceRegistry.layerTestWith([instance]))),
     ),
   );
   return yield* (yield* registry.get(instance.instanceId))
@@ -123,15 +117,7 @@ it.effect(
         ProviderAdapterRegistry.ProviderAdapterRegistryV2,
       ).pipe(
         Effect.provide(
-          layerRegistry.pipe(
-            Layer.provide(
-              Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
-                getInstance: (id) =>
-                  Effect.succeed(related.find((instance) => instance.instanceId === id)),
-                listInstances: Effect.succeed(related),
-              }),
-            ),
-          ),
+          layerRegistry.pipe(Layer.provide(ProviderInstanceRegistry.layerTestWith(related))),
         ),
       );
       const adapter = yield* registry.get(personalId);

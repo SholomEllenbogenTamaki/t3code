@@ -23,26 +23,25 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
-import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
-import * as ProjectionStore from "./ProjectionStore.ts";
-import * as RunFinalizationService from "./RunFinalizationService.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
+import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
-import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
-import * as ServerSettings from "../serverSettings.ts";
+import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 
 const threadId = ThreadId.make("thread:effect-worker-restart");
 const oldSessionId = ProviderSessionId.make("provider-session:effect-worker-restart:old");
@@ -95,6 +94,25 @@ function layerExecutorFor(input: {
   readonly respond?: RuntimeRequestService.RuntimeRequestServiceV2["Service"]["respond"];
 }) {
   const record = (event: string) => Ref.update(input.events, (events) => [...events, event]);
+  const layerReplay = ProviderReplayHarness.layerWithRegistry(
+    { name: "effect-worker-executor" },
+    ProviderAdapterRegistry.layerFromAdapters([]),
+    {
+      runEffectWorker: false,
+      ...(input.continueAfterRestart === true ? { continueThreadsAfterServerUpdate: true } : {}),
+    },
+  );
+  const layerWrappedThreads = Layer.effect(
+    ThreadManagementService.ThreadManagementService,
+    Effect.gen(function* () {
+      const real = yield* ThreadManagementService.ThreadManagementService;
+      return ThreadManagementService.ThreadManagementService.of({
+        ...real,
+        ...input.threads,
+      });
+    }),
+  ).pipe(Layer.provideMerge(layerReplay));
+
   const layerDependencies = Layer.mergeAll(
     Layer.succeed(
       ProviderTurnControlService.ProviderTurnControlServiceV2,
@@ -171,18 +189,9 @@ function layerExecutorFor(input: {
       }),
     ),
   );
-  return EffectWorker.layerExecutor.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        layerDependencies,
-        Layer.mock(ThreadManagementService.ThreadManagementService)(input.threads ?? {}),
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({}),
-        Layer.mock(ProjectionMaintenance.ProjectionMaintenanceV2)({}),
-        ServerSettings.layerTest(
-          input.continueAfterRestart === true ? { continueThreadsAfterServerUpdate: true } : {},
-        ),
-      ),
-    ),
+  return Layer.fresh(EffectWorker.layerExecutor).pipe(
+    Layer.provide(layerDependencies),
+    Layer.provide(layerWrappedThreads),
   );
 }
 
@@ -300,47 +309,44 @@ it.effect.each([
 
 it.effect("keeps requeueing a failed claim while the database is locked", () =>
   Effect.gen(function* () {
-    const now = DateTime.formatIso(yield* DateTime.now);
     const effectId = "effect:worker-requeue-lock-timeout";
     const workerId = "worker-requeue-lock-timeout";
-    const claimedEffect: EffectOutbox.OrchestrationEffectV2 = {
-      id: effectId,
-      commandId: CommandId.make("command:worker-requeue-lock-timeout"),
-      threadId,
-      request: { type: "provider-runtime.continue", sourceRunId: runId },
-      status: "running",
-      attemptCount: 1,
-      availableAt: now,
-      leaseOwner: workerId,
-      createdAt: now,
-      updatedAt: now,
-      completedAt: null,
-      lastError: null,
-    };
     const lockedWrites = yield* Ref.make(3);
     const requeued = yield* Ref.make(false);
     const firstLockTimeout = yield* Deferred.make<void>();
-    const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-      claimNext: () => Effect.succeedSome(claimedEffect),
-      get: () => Effect.succeedSome(claimedEffect),
-      awaitCancellation: () => Effect.never,
-      clearCancellation: () => Effect.void,
-      retry: () =>
-        Effect.gen(function* () {
-          if ((yield* Ref.getAndUpdate(lockedWrites, (count) => count - 1)) > 0) {
-            yield* Deferred.succeed(firstLockTimeout, undefined);
-            return yield* new EffectOutbox.EffectOutboxError({
-              operation: "retry",
-              effectId,
-              cause: new SqlError.SqlError({
-                reason: new SqlError.LockTimeoutError({ cause: null }),
-              }),
-            });
-          }
-          yield* Ref.set(requeued, true);
-          return true;
-        }),
-    });
+    const layerOutbox = Layer.effect(
+      EffectOutbox.EffectOutboxV2,
+      Effect.gen(function* () {
+        const real = yield* EffectOutbox.EffectOutboxV2;
+        yield* real.enqueue([
+          {
+            id: effectId,
+            commandId: CommandId.make("command:worker-requeue-lock-timeout"),
+            threadId,
+            request: { type: "provider-runtime.continue", sourceRunId: runId },
+          },
+        ]);
+        return EffectOutbox.EffectOutboxV2.of({
+          ...real,
+          retry: (input) =>
+            Effect.gen(function* () {
+              if ((yield* Ref.getAndUpdate(lockedWrites, (count) => count - 1)) > 0) {
+                yield* Deferred.succeed(firstLockTimeout, undefined);
+                return yield* new EffectOutbox.EffectOutboxError({
+                  operation: "retry",
+                  effectId,
+                  cause: new SqlError.SqlError({
+                    reason: new SqlError.LockTimeoutError({ cause: null }),
+                  }),
+                });
+              }
+              const updated = yield* real.retry(input);
+              yield* Ref.set(requeued, updated);
+              return updated;
+            }),
+        });
+      }),
+    ).pipe(Layer.provide(EffectOutbox.layer), Layer.provide(SqlitePersistence.layerMemory));
     const layerExecutor = Layer.succeed(
       EffectWorker.OrchestrationEffectExecutorV2,
       EffectWorker.OrchestrationEffectExecutorV2.of({
@@ -375,43 +381,44 @@ it.effect("keeps requeueing a failed claim while the database is locked", () =>
 
 it.effect("arms cancellation before the durable pre-execution check", () =>
   Effect.gen(function* () {
-    const now = DateTime.formatIso(yield* DateTime.now);
     const effectId = "effect:worker-cancellation-registration-race";
     const workerId = "worker-cancellation-registration-race";
-    const claimedEffect: EffectOutbox.OrchestrationEffectV2 = {
-      id: effectId,
-      commandId: CommandId.make("command:worker-cancellation-registration-race"),
-      threadId: ThreadId.make("thread:worker-cancellation-registration-race"),
-      request: { type: "terminal.cleanup" },
-      status: "running",
-      attemptCount: 1,
-      availableAt: now,
-      leaseOwner: workerId,
-      createdAt: now,
-      updatedAt: now,
-      completedAt: null,
-      lastError: null,
-    };
     const signal = yield* Deferred.make<void>();
     let cancellationArmed = false;
     const executionCount = yield* Ref.make(0);
     const settlementCount = yield* Ref.make(0);
-    const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-      claimNext: () => Effect.succeedSome(claimedEffect),
-      awaitCancellation: () => {
-        cancellationArmed = true;
-        return Deferred.await(signal);
-      },
-      get: () =>
-        Effect.gen(function* () {
-          if (cancellationArmed) {
-            yield* Deferred.succeed(signal, undefined);
-          }
-          return Option.some(claimedEffect);
-        }),
-      clearCancellation: () => Effect.void,
-      succeed: () => Ref.update(settlementCount, (count) => count + 1).pipe(Effect.as(true)),
-    });
+    const layerOutbox = Layer.effect(
+      EffectOutbox.EffectOutboxV2,
+      Effect.gen(function* () {
+        const real = yield* EffectOutbox.EffectOutboxV2;
+        yield* real.enqueue([
+          {
+            id: effectId,
+            commandId: CommandId.make("command:worker-cancellation-registration-race"),
+            threadId: ThreadId.make("thread:worker-cancellation-registration-race"),
+            request: { type: "terminal.cleanup" },
+          },
+        ]);
+        return EffectOutbox.EffectOutboxV2.of({
+          ...real,
+          awaitCancellation: () => {
+            cancellationArmed = true;
+            return Deferred.await(signal);
+          },
+          get: (id) =>
+            Effect.gen(function* () {
+              if (cancellationArmed) {
+                yield* Deferred.succeed(signal, undefined);
+              }
+              return yield* real.get(id);
+            }),
+          succeed: (input) =>
+            Ref.update(settlementCount, (count) => count + 1).pipe(
+              Effect.andThen(real.succeed(input)),
+            ),
+        });
+      }),
+    ).pipe(Layer.provide(EffectOutbox.layer), Layer.provide(SqlitePersistence.layerMemory));
     const layerExecutor = Layer.succeed(
       EffectWorker.OrchestrationEffectExecutorV2,
       EffectWorker.OrchestrationEffectExecutorV2.of({
@@ -439,46 +446,45 @@ it.effect("arms cancellation before the durable pre-execution check", () =>
 
 it.effect("terminalizes a process-bound claim when success settlement fails", () =>
   Effect.gen(function* () {
-    const now = DateTime.formatIso(yield* DateTime.now);
     const effectId = "effect:worker-process-bound-settlement-failure";
     const workerId = "worker-process-bound-settlement-failure";
-    const claimedEffect: EffectOutbox.OrchestrationEffectV2 = {
-      id: effectId,
-      commandId: CommandId.make("command:worker-process-bound-settlement-failure"),
-      threadId: ThreadId.make("thread:worker-process-bound-settlement-failure"),
-      request: {
-        type: "provider-turn.start",
-        runId: RunId.make("run:worker-process-bound-settlement-failure"),
-      },
-      status: "running",
-      attemptCount: 1,
-      availableAt: now,
-      leaseOwner: workerId,
-      createdAt: now,
-      updatedAt: now,
-      completedAt: null,
-      lastError: null,
-    };
     const retries = yield* Ref.make(0);
     const terminalErrors = yield* Ref.make<ReadonlyArray<string>>([]);
     const executionCount = yield* Ref.make(0);
-    const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-      claimNext: () => Effect.succeedSome(claimedEffect),
-      get: () => Effect.succeedSome(claimedEffect),
-      awaitCancellation: () => Effect.never,
-      clearCancellation: () => Effect.void,
-      succeed: () =>
-        Effect.fail(
-          new EffectOutbox.EffectOutboxError({
-            operation: "succeed",
-            effectId,
-            cause: "simulated success settlement failure",
-          }),
-        ),
-      retry: () => Ref.update(retries, (count) => count + 1).pipe(Effect.as(true)),
-      fail: ({ error }) =>
-        Ref.update(terminalErrors, (existing) => [...existing, error]).pipe(Effect.as(true)),
-    });
+    const layerOutbox = Layer.effect(
+      EffectOutbox.EffectOutboxV2,
+      Effect.gen(function* () {
+        const real = yield* EffectOutbox.EffectOutboxV2;
+        yield* real.enqueue([
+          {
+            id: effectId,
+            commandId: CommandId.make("command:worker-process-bound-settlement-failure"),
+            threadId: ThreadId.make("thread:worker-process-bound-settlement-failure"),
+            request: {
+              type: "provider-turn.start",
+              runId: RunId.make("run:worker-process-bound-settlement-failure"),
+            },
+          },
+        ]);
+        return EffectOutbox.EffectOutboxV2.of({
+          ...real,
+          succeed: () =>
+            Effect.fail(
+              new EffectOutbox.EffectOutboxError({
+                operation: "succeed",
+                effectId,
+                cause: "simulated success settlement failure",
+              }),
+            ),
+          retry: (input) =>
+            Ref.update(retries, (count) => count + 1).pipe(Effect.andThen(real.retry(input))),
+          fail: (input) =>
+            Ref.update(terminalErrors, (existing) => [...existing, input.error]).pipe(
+              Effect.andThen(real.fail(input)),
+            ),
+        });
+      }),
+    ).pipe(Layer.provide(EffectOutbox.layer), Layer.provide(SqlitePersistence.layerMemory));
     const layerExecutor = Layer.succeed(
       EffectWorker.OrchestrationEffectExecutorV2,
       EffectWorker.OrchestrationEffectExecutorV2.of({

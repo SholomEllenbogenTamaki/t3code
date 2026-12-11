@@ -401,10 +401,10 @@ export function layerWithRegistry<Error>(
         ),
         layerMcpProviderSessions,
         McpSessionRegistryTestkit.layer,
-        layerServerSettings,
-        layerServerConfig,
       ),
     ),
+    Layer.provideMerge(layerServerSettings),
+    Layer.provideMerge(layerServerConfig),
     Layer.provide(options.databaseLayer ?? SqlitePersistence.layerMemory),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );

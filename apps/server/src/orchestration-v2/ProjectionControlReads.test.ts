@@ -14,7 +14,6 @@ import {
   RuntimeRequestId,
   ThreadId,
   type OrchestrationV2DomainEvent,
-  type OrchestrationV2StoredEvent,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -25,13 +24,17 @@ import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
 const threadId = ThreadId.make("thread:control-reads");
 const providerThreadId = ProviderThreadId.make("provider-thread:control-reads");
@@ -283,42 +286,93 @@ it.effect.each(storageCases)(
       assert.instanceOf(missingThread, ProjectionStore.ProjectionStoreThreadNotFoundError);
 
       const calls: string[] = [];
-      const layerSessions = Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-        get: () =>
-          Effect.succeedSome({
+      const recordingAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+        instanceId: providerInstanceId,
+        driver,
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+        openSession: (openInput) =>
+          Effect.succeed({
+            instanceId: providerInstanceId,
+            driver,
+            providerSessionId: openInput.providerSessionId,
+            providerSession: {
+              id: openInput.providerSessionId,
+              driver,
+              providerInstanceId,
+              status: "ready",
+              cwd: openInput.runtimePolicy.cwd ?? process.cwd(),
+              model: openInput.modelSelection.model,
+              capabilities: CodexProviderCapabilitiesV2,
+              createdAt: now,
+              updatedAt: now,
+              lastError: null,
+            },
+            events: Stream.never,
+            ensureThread: () => Effect.die("unused ensureThread"),
+            resumeThread: () => Effect.die("unused resumeThread"),
+            startTurn: () => Effect.die("unused startTurn"),
             interruptTurn: () =>
               Effect.sync(() => {
                 calls.push("interrupt");
               }),
-            steerTurn: (input: {
-              message: {
-                text: string;
-              };
-              runId: RunId;
-            }) =>
+            steerTurn: (steerInput) =>
               Effect.sync(() => {
-                assert.equal(input.runId, runId);
-                calls.push(input.message.text);
+                assert.equal(steerInput.runId, runId);
+                calls.push(steerInput.message.text);
               }),
             respondToRuntimeRequest: () =>
               Effect.sync(() => {
                 calls.push("reply");
               }),
-          } as never),
-      });
-      // Each pull is announced, so a second pull proves Stop judged the first event.
+            readThreadSnapshot: () => Effect.die("unused readThreadSnapshot"),
+            rollbackThread: () => Effect.die("unused rollbackThread"),
+            forkThread: () => Effect.die("unused forkThread"),
+          }),
+      };
+
+      const sql = yield* SqlClient.SqlClient;
+      const layerRuntime = ProviderReplayHarness.layerWithRegistry(
+        { name: "projection-control-reads" },
+        ProviderAdapterRegistry.layerFromAdapters([recordingAdapter]),
+        {
+          databaseLayer: Layer.succeed(SqlClient.SqlClient, sql),
+          runEffectWorker: false,
+        },
+      );
       const pulls = yield* Queue.unbounded<void>();
-      const committed = yield* Queue.unbounded<OrchestrationV2StoredEvent>();
-      const layerEvents = Layer.mock(EventSink.EventSinkV2)({
-        latestSequence: () => Effect.succeed(0),
-        stream: () =>
-          Stream.fromEffectRepeat(
-            Queue.offer(pulls, undefined).pipe(Effect.andThen(Queue.take(committed))),
-          ),
-      });
+      const layerRuntimeObserved = Layer.effect(
+        EventSink.EventSinkV2,
+        Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          return EventSink.EventSinkV2.of({
+            ...sink,
+            stream: (options) =>
+              Stream.fromEffect(Queue.offer(pulls, undefined)).pipe(
+                Stream.flatMap(() => sink.stream(options)),
+                Stream.tap(() => Queue.offer(pulls, undefined)),
+              ),
+          });
+        }),
+      ).pipe(Layer.provideMerge(layerRuntime));
+
       yield* Effect.gen(function* () {
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const sink = yield* EventSink.EventSinkV2;
         const control = yield* ProviderTurnControlService.ProviderTurnControlServiceV2;
         const reply = yield* RuntimeRequestService.RuntimeRequestServiceV2;
+
+        yield* sessions.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy: {
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            cwd: process.cwd(),
+          },
+        });
+
         const interrupt = control.interrupt({
           threadId,
           providerThreadId,
@@ -328,6 +382,7 @@ it.effect.each(storageCases)(
         // The provider never reports the turn settled, so Stop returns at the bound.
         const unconfirmed = yield* Effect.forkChild(interrupt);
         yield* Queue.take(pulls);
+        yield* Effect.yieldNow;
         yield* TestClock.adjust("2 seconds");
         yield* Fiber.join(unconfirmed);
         yield* control.steer({
@@ -365,26 +420,31 @@ it.effect.each(storageCases)(
         assert.lengthOf(calls, 3);
         const confirmed = yield* Effect.forkChild(interrupt);
         yield* Queue.take(pulls);
-        const ingest = (sequence: number, event: OrchestrationV2DomainEvent) =>
-          store
-            .apply(event)
-            .pipe(Effect.andThen(Queue.offer(committed, { sequence, commandId: null, event })));
-        yield* ingest(1, {
-          id: EventId.make("control:turn-completed"),
-          type: "provider-turn.updated",
-          threadId,
-          occurredAt: now,
-          payload: { ...context.providerTurn!, status: "completed", completedAt: now },
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("control:turn-completed"),
+              type: "provider-turn.updated",
+              threadId,
+              occurredAt: now,
+              payload: { ...context.providerTurn!, status: "completed", completedAt: now },
+            },
+          ],
         });
         // A settled provider turn is not enough; Stop waits for its attempt to finalize.
         yield* Queue.take(pulls);
+        yield* Effect.yieldNow;
         assert.isUndefined(confirmed.pollUnsafe());
-        yield* ingest(2, {
-          id: EventId.make("control:attempt-completed"),
-          type: "run-attempt.updated",
-          threadId,
-          occurredAt: now,
-          payload: { ...context.attempt!, status: "completed", completedAt: now },
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("control:attempt-completed"),
+              type: "run-attempt.updated",
+              threadId,
+              occurredAt: now,
+              payload: { ...context.attempt!, status: "completed", completedAt: now },
+            },
+          ],
         });
         yield* Fiber.join(confirmed);
         yield* interrupt;
@@ -397,10 +457,12 @@ it.effect.each(storageCases)(
         ]);
       }).pipe(
         Effect.provide(
-          Layer.merge(ProviderTurnControlService.layer, RuntimeRequestService.layer).pipe(
-            Layer.provide(
-              Layer.mergeAll(layerSessions, layerEvents, McpAppModelContext.layerEmpty),
-            ),
+          Layer.merge(
+            Layer.fresh(ProviderTurnControlService.layer),
+            Layer.fresh(RuntimeRequestService.layer),
+          ).pipe(
+            Layer.provide(McpAppModelContext.layerEmpty),
+            Layer.provideMerge(layerRuntimeObserved),
           ),
         ),
       );

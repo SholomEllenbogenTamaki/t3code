@@ -1673,3 +1673,34 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(VcsStatusBroadcaster, make);
+
+export const layerTestWith = (
+  overrides: Partial<VcsStatusBroadcaster["Service"]> = {},
+): Layer.Layer<VcsStatusBroadcaster> => {
+  const unsupported = (op: string) => Effect.die(`VcsStatusBroadcaster.layerTestWith: ${op}`);
+  return Layer.succeed(
+    VcsStatusBroadcaster,
+    VcsStatusBroadcaster.of({
+      streamBranchStatus: () => Stream.empty,
+      refreshBranchStatus: Effect.fn("VcsStatusBroadcaster.refreshBranchStatus")(() =>
+        unsupported("refreshBranchStatus"),
+      ),
+      streamBranchChanges: Stream.empty,
+      getStatus: Effect.fn("VcsStatusBroadcaster.getStatus")(() => unsupported("getStatus")),
+      refreshLocalStatus: Effect.fn("VcsStatusBroadcaster.refreshLocalStatus")(() =>
+        unsupported("refreshLocalStatus"),
+      ),
+      refreshAfterCheckout: Effect.fn("VcsStatusBroadcaster.refreshAfterCheckout")(() =>
+        unsupported("refreshAfterCheckout"),
+      ),
+      refreshStatus: Effect.fn("VcsStatusBroadcaster.refreshStatus")(() =>
+        unsupported("refreshStatus"),
+      ),
+      refreshPullRequestStatus: Effect.fn("VcsStatusBroadcaster.refreshPullRequestStatus")(() =>
+        unsupported("refreshPullRequestStatus"),
+      ),
+      streamStatus: () => Stream.empty,
+      ...overrides,
+    }),
+  );
+};
