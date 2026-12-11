@@ -893,3 +893,74 @@ it.effect("a cancel racing a child's completion settles the task once", () =>
     }).pipe(Effect.provide(harness.layer));
   }),
 );
+
+it.effect("one bulk cancel stops running and not yet started children, starting none", () =>
+  Effect.gen(function* () {
+    const harness = yield* fanOutHarness("delegated-bulk-cancel");
+    const parentThreadId = ThreadId.make("thread:delegated-bulk-cancel-parent");
+    return yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const settle = Effect.gen(function* () {
+        for (let attempt = 0; attempt < 5; attempt++) {
+          yield* worker.drain();
+          yield* TestClock.adjust("1 second");
+        }
+      });
+      const parentRun = yield* startParent({ threadId: parentThreadId, cwd: harness.cwd });
+      yield* delegate({ parentThreadId, parentRun, key: "running" });
+      yield* settle;
+      // The effect worker has not run since, so these children have not reached their provider.
+      yield* delegate({ parentThreadId, parentRun, key: "waiting-1" });
+      yield* delegate({ parentThreadId, parentRun, key: "waiting-2" });
+      const tasks = (yield* orchestrator.getThreadProjection(parentThreadId)).subagents;
+      assert.lengthOf(tasks, 3);
+      const startedBefore = new Set(harness.turns.map((entry) => entry.turn.threadId));
+      assert.deepEqual(
+        tasks.map((task) => startedBefore.has(task.childThreadId!)),
+        [true, false, false],
+      );
+
+      const results = yield* orchestrator.cancelDelegatedTasks({
+        parentThreadId,
+        tasks: tasks.map((task) => ({
+          taskId: task.id,
+          command: {
+            type: "thread.stop" as const,
+            commandId: CommandId.make(`bulk-cancel:${task.id}`),
+            threadId: task.childThreadId!,
+            stopDelegatedTasks: false,
+          },
+          stopDescendants: () => Effect.void,
+          disposeCompletionDelivery: true,
+        })),
+      });
+      assert.deepEqual(
+        results.map(({ stop }) => stop._tag),
+        ["Success", "Success", "Success"],
+      );
+      yield* settle;
+
+      const startedAfter = new Set(harness.turns.map((entry) => entry.turn.threadId));
+      const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+      for (const task of tasks) {
+        const settled = parent.subagents.find((row) => row.id === task.id)!;
+        assert.include(["interrupted", "cancelled"], settled.status, `${task.title} settled`);
+        assert.notEqual(settled.completedAt, null);
+        assert.equal(settled.completionDelivery?.state, "disposed", `${task.title} wakes no one`);
+        const child = yield* orchestrator.getThreadProjection(task.childThreadId!);
+        assert.deepEqual(
+          child.runs.filter((run) => run.status !== "interrupted" && run.status !== "cancelled"),
+          [],
+        );
+        if (!startedBefore.has(task.childThreadId!)) {
+          assert.isFalse(startedAfter.has(task.childThreadId!), `${task.title} never started`);
+        }
+      }
+      assert.isFalse(
+        parent.messages.some((message) => message.delegatedCompletion !== undefined),
+        "no wake for the cancelling parent",
+      );
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);

@@ -4746,7 +4746,9 @@ describe("OrchestratorMcpService bulk task control", () => {
                 if (cancel.afterStop === undefined) return { stop: Exit.void };
                 return {
                   stop: Exit.void,
-                  afterStop: yield* Effect.exit(cancel.afterStop(dispatch)),
+                  afterStop: yield* Effect.exit(
+                    cancel.afterStop(dispatch, { completionDeliveryDisposed: false }),
+                  ),
                 };
               }),
             ),

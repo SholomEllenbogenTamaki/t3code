@@ -2941,9 +2941,10 @@ const make = Effect.gen(function* () {
     cancel: LocalTaskCancel,
     terminal: TerminalTaskStatus | undefined,
     dispatch: OrchestratorV2Shape["dispatch"],
+    stopped: { readonly completionDeliveryDisposed: boolean },
   ) {
     const cancelled = terminal === undefined ? false : yield* cancelOrphanTask(cancel, dispatch);
-    const dispose = disposeDeliveryCommand(cancel);
+    const dispose = stopped.completionDeliveryDisposed ? undefined : disposeDeliveryCommand(cancel);
     const disposed =
       dispose === undefined
         ? Exit.void
@@ -3914,8 +3915,11 @@ const make = Effect.gen(function* () {
           command: childStopCommand(cancel),
           stopDescendants: stopTaskDescendants(cancel),
           limit: cancel.limit,
-          afterStop: (dispatch: OrchestratorV2Shape["dispatch"]) =>
-            afterTaskStop(cancel, terminal, dispatch),
+          disposeCompletionDelivery: disposeDeliveryCommand(cancel) !== undefined,
+          afterStop: (
+            dispatch: OrchestratorV2Shape["dispatch"],
+            stopped: { readonly completionDeliveryDisposed: boolean },
+          ) => afterTaskStop(cancel, terminal, dispatch, stopped),
         })),
       });
       const settled = yield* Effect.forEach(
