@@ -1,10 +1,14 @@
 import { CheckpointScopeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FiberMap from "effect/FiberMap";
 import * as FiberSet from "effect/FiberSet";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import * as ProjectEnrichment from "../project/ProjectEnrichmentService.ts";
@@ -16,6 +20,8 @@ import * as CheckpointCapture from "./CheckpointCaptureService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
 const REPOSITORY_REFRESH_CONCURRENCY = 4;
+// Turns in one folder end in bursts during a fan-out; one display read this often serves them all.
+const LOCAL_REFRESH_SPACING_MS = 1_000;
 
 export class RunFinalizationError extends Schema.TaggedError<RunFinalizationError>()(
   "RunFinalizationError",
@@ -122,6 +128,20 @@ export const layerObserver = Layer.effect(
     const pullRequestLookups = yield* FiberMap.make<string>();
     const repositoryRefreshes = yield* FiberMap.make<ThreadId>();
     const identityRefreshes = yield* FiberMap.make<ProjectId>();
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    // Adding a remote rewrites the repository's config. Each entry is the config's stat when a
+    // refresh still found no remote, so a turn that left it alone spawns no Git to learn that again.
+    const remotelessConfigs = new Map<string, string>();
+    const repositoryConfigStat = (workspaceRoot: string) =>
+      fileSystem.stat(path.join(workspaceRoot, ".git", "config")).pipe(
+        Effect.map((info) =>
+          info.type === "File" && Option.isSome(info.mtime)
+            ? `${info.mtime.value.getTime()}:${info.size}`
+            : null,
+        ),
+        Effect.orElseSucceed(() => null),
+      );
     // A turn can add the first remote (`git remote add`, `gh repo create --push`), which the
     // enrichment and resolver caches would otherwise keep reporting as missing for a minute.
     const refreshMissingRepositoryIdentity = Effect.fn(
@@ -132,7 +152,16 @@ export const layerObserver = Layer.effect(
         if (Option.isNone(project)) return;
         const { workspaceRoot } = project.value;
         if ((yield* enrichment.readRepositoryIdentity(workspaceRoot)) !== null) return;
+        const configStat = yield* repositoryConfigStat(workspaceRoot);
+        if (configStat !== null && remotelessConfigs.get(workspaceRoot) === configStat) return;
+        remotelessConfigs.delete(workspaceRoot);
         yield* enrichment.refreshRepositoryIdentity(workspaceRoot);
+        if (
+          configStat !== null &&
+          (yield* enrichment.readRepositoryIdentity(workspaceRoot)) === null
+        ) {
+          remotelessConfigs.set(workspaceRoot, configStat);
+        }
       },
       (effect, projectId) =>
         effect.pipe(
@@ -144,6 +173,45 @@ export const layerObserver = Layer.effect(
           ),
         ),
     );
+    // A read scheduled but not started yet, which later turn ends in the folder join, and when the
+    // folder's last read started.
+    const pendingLocalRefreshes = new Map<
+      string,
+      Deferred.Deferred<
+        Effect.Success<ReturnType<typeof vcsStatus.refreshLocalStatus>>,
+        Effect.Error<ReturnType<typeof vcsStatus.refreshLocalStatus>>
+      >
+    >();
+    const localRefreshStartedAt = new Map<string, number>();
+    const refreshLocal = Effect.fnUntraced(function* (cwd: string) {
+      const pending = pendingLocalRefreshes.get(cwd);
+      if (pending !== undefined) return yield* Deferred.await(pending);
+      const result = yield* Deferred.make<
+        Effect.Success<ReturnType<typeof vcsStatus.refreshLocalStatus>>,
+        Effect.Error<ReturnType<typeof vcsStatus.refreshLocalStatus>>
+      >();
+      pendingLocalRefreshes.set(cwd, result);
+      const now = yield* Clock.currentTimeMillis;
+      const wait = (localRefreshStartedAt.get(cwd) ?? -Infinity) + LOCAL_REFRESH_SPACING_MS - now;
+      const read = Effect.gen(function* () {
+        if (wait > 0) yield* Effect.sleep(wait);
+        pendingLocalRefreshes.delete(cwd);
+        localRefreshStartedAt.set(cwd, yield* Clock.currentTimeMillis);
+        const [, local] = yield* Effect.all(
+          [workspaceEntries.refresh(cwd, "passive"), vcsStatus.refreshLocalStatus(cwd)],
+          { concurrency: "unbounded" },
+        );
+        return local;
+      });
+      return yield* read.pipe(
+        Effect.onExit((exit) =>
+          Effect.suspend(() => {
+            if (pendingLocalRefreshes.get(cwd) === result) pendingLocalRefreshes.delete(cwd);
+            return Deferred.done(result, exit);
+          }),
+        ),
+      );
+    });
     return {
       refreshAfterTurn: pullRequests.refreshAfterTurn,
       // A project can track dozens of repositories, so the next turn must not wait for them all.
@@ -169,11 +237,8 @@ export const layerObserver = Layer.effect(
       }),
       refresh: Effect.fn("RunFinalizationService.refresh")(
         function* ({ cwd, threadId, runId }) {
-          const [, local] = yield* Effect.all(
-            [workspaceEntries.refresh(cwd, "passive"), vcsStatus.refreshLocalStatus(cwd)],
-            { concurrency: "unbounded" },
-          );
-          const thread = yield* projections.getThreadShell(threadId);
+          const local = yield* refreshLocal(cwd);
+          const thread = yield* projections.findThread(threadId);
           if (!thread) return;
           // Forge discovery probes can take seconds; like the PR lookup, the next turn must not wait.
           yield* refreshMissingRepositoryIdentity(thread.projectId).pipe(
@@ -181,7 +246,9 @@ export const layerObserver = Layer.effect(
           );
           if (local.refName === null || local.isDefaultRef) return;
           if (thread.branch !== local.refName) return;
-          if (thread.activeRunId !== null && thread.activeRunId !== runId) return;
+          // Which run is active comes from the shell, which only a branch with a lookup needs.
+          const activeRunId = (yield* projections.getThreadShell(threadId))?.activeRunId ?? null;
+          if (activeRunId !== null && activeRunId !== runId) return;
           // The forge CLI can take minutes, so the next turn must not wait for it. A newer
           // turn's lookup replaces a running one instead of queueing behind the cwd's lock.
           yield* vcsStatus.refreshPullRequestStatus(cwd).pipe(

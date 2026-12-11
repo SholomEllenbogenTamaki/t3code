@@ -1,8 +1,10 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointScopeId,
   RunId,
   ThreadId,
+  type OrchestrationV2AppThread,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
@@ -132,6 +134,7 @@ it.effect.each(
   const layer = RunFinalization.layerObserver.pipe(
     Layer.provide(
       Layer.mergeAll(
+        NodeServices.layer,
         layerNoProject,
         Layer.mock(WorkspaceEntries.WorkspaceEntries)({ refresh: () => Effect.void }),
         Layer.mock(PullRequestService.PullRequestService)({
@@ -156,6 +159,11 @@ it.effect.each(
           },
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          findThread: () =>
+            Effect.succeed({
+              id: threadId,
+              branch: scenario.branch,
+            } as OrchestrationV2AppThread),
           getThreadShell: () =>
             Effect.succeed({
               id: threadId,

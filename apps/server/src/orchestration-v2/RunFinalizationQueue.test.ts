@@ -1,3 +1,4 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   CheckpointId,
@@ -60,11 +61,12 @@ const makeWorker = (
       Effect.succeed({
         scopes: [{ id: scopeId, cwd: "/repo", hasCheckpointForRun: false }],
       }),
-    getThreadShell: () => Effect.succeed(null),
+    findThread: () => Effect.succeed(null),
   });
   const observer = RunFinalization.layerObserver.pipe(
     Layer.provide(
       Layer.mergeAll(
+        NodeServices.layer,
         projections,
         Layer.mock(ProjectService.ProjectService)({}),
         Layer.mock(ProjectEnrichment.ProjectEnrichmentService)({}),
