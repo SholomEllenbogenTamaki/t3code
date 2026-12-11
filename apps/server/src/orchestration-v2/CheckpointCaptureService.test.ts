@@ -1722,7 +1722,11 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
           commands: [...snapshot, "diff"],
         });
         // Nothing changed, so there is nothing to diff.
-        assert.deepEqual(yield* capture(3, Effect.void), { files: [], commands: snapshot });
+        // A folder with uncommitted work is asked now and then whether it became clean.
+        assert.deepEqual(yield* capture(3, Effect.void), {
+          files: [],
+          commands: ["status", ...snapshot],
+        });
         // A commit moves HEAD; its paths are read without resolving the range again.
         const committed = yield* capture(
           4,
