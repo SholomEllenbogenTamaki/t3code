@@ -215,6 +215,7 @@ import {
   compactThreadStreamItemForWire,
   makeLiveBodyDeduper,
   omitProjectionCheckpointFilesForWire,
+  omitRunDelegatedCompletionForWire,
   projectDomainEventForWire,
   projectThreadProjectionForWire,
   threadStreamEventItem,
@@ -1420,7 +1421,8 @@ export const subscribeOrchestrationV2Thread = Effect.fn("ws.orchestrationV2.subs
     // Replay, snapshot, and live tail share one encoder and deduper: each must see every delivered record.
     // Compact after delta encoding: a settling item's final chunk must match its full streamed text.
     const withLiveDedupe = <E, R>(stream: Stream.Stream<OrchestrationV2ThreadStreamItem, E, R>) => {
-      const withDeltas = textDeltas ? withLiveTextDeltas(stream) : stream;
+      const withoutCohorts = Stream.map(stream, omitRunDelegatedCompletionForWire);
+      const withDeltas = textDeltas ? withLiveTextDeltas(withoutCohorts) : withoutCohorts;
       const compacted = compactItemBodies
         ? Stream.map(withDeltas, compactThreadStreamItemForWire)
         : withDeltas;
