@@ -4,6 +4,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schedule from "effect/Schedule";
@@ -114,6 +115,38 @@ export const holdWhileWanted = <E, R>(
     Stream.runDrain,
   );
 
+const ACTIVE_RUN_STATUSES: ReadonlySet<string> = new Set(["preparing", "starting", "running"]);
+
+/**
+ * Whether any run is active, from a snapshot and the run changes after it. A run update carries
+ * its status, so only the change that empties the set asks the database again: a fan-out of
+ * many runs costs no query per update, and the database still decides when the machine may sleep.
+ */
+export const followActiveRuns = <E, R, E2, R2>(
+  readActiveRunIds: Effect.Effect<ReadonlySet<string>, E, R>,
+  runChanges: Stream.Stream<{ readonly id: string; readonly status: string }, E2, R2>,
+): Stream.Stream<boolean, E | E2, R | R2> =>
+  Stream.unwrap(
+    Effect.map(readActiveRunIds, (snapshot) => {
+      let active = new Set(snapshot);
+      return Stream.concat(
+        Stream.succeed(active.size > 0),
+        runChanges.pipe(
+          Stream.mapEffect((run) => {
+            if (ACTIVE_RUN_STATUSES.has(run.status)) active.add(run.id);
+            else if (active.delete(run.id) && active.size === 0) {
+              return Effect.map(readActiveRunIds, (ids) => {
+                active = new Set(ids);
+                return active.size > 0;
+              });
+            }
+            return Effect.succeed(active.size > 0);
+          }),
+        ),
+      );
+    }),
+  );
+
 // Reads, the event subscription and the inhibitor retry until they succeed; the cap keeps a
 // host without an inhibitor (e.g. no logind) from retrying and warning constantly.
 const backoff = Schedule.exponential("5 seconds").pipe(
@@ -156,13 +189,11 @@ export const layer = Layer.effectDiscard(
     const sql = yield* SqlClient.SqlClient;
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
 
-    const hasActiveRun = sql<{ readonly active: number }>`
-      SELECT EXISTS (
-        SELECT 1 FROM orchestration_v2_projection_runs
-        WHERE status IN ('preparing', 'starting', 'running')
-      ) AS active
+    const readActiveRunIds = sql<{ readonly run_id: string }>`
+      SELECT run_id FROM orchestration_v2_projection_runs
+      WHERE status IN ('preparing', 'starting', 'running')
     `.pipe(
-      Effect.map((rows) => rows[0]?.active === 1),
+      Effect.map((rows) => new Set(rows.map((row) => row.run_id))),
       retryWithBackoff("keep-awake could not read active runs"),
     );
     // Read the cursor before the snapshot so a run changing in between is replayed, not missed.
@@ -170,22 +201,22 @@ export const layer = Layer.effectDiscard(
       events.latestApplicationSequence.pipe(
         retryWithBackoff("keep-awake could not read the event cursor"),
         Effect.map((afterSequence) =>
-          Stream.concat(
-            Stream.succeed(undefined),
+          followActiveRuns(
+            readActiveRunIds,
             events
               .streamApplicationEvents({ afterSequence })
               .pipe(
-                Stream.filter(
-                  (stored) =>
-                    "event" in stored &&
-                    (stored.event.type === "run.created" || stored.event.type === "run.updated"),
+                Stream.filterMap((stored) =>
+                  "event" in stored &&
+                  (stored.event.type === "run.created" || stored.event.type === "run.updated")
+                    ? Result.succeed(stored.event.payload)
+                    : Result.failVoid,
                 ),
               ),
           ),
         ),
       ),
     ).pipe(
-      Stream.mapEffect(() => hasActiveRun),
       // A failed subscription resubscribes, which re-reads the cursor and the snapshot.
       Stream.tapCause((cause) =>
         Effect.logWarning("keep-awake run event stream failed", { cause }),
