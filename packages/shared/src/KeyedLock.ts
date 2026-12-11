@@ -75,15 +75,18 @@ interface PriorityWaiter {
 interface PriorityEntry {
   readonly waiting: Array<PriorityWaiter>;
   readonly background: Array<PriorityWaiter>;
-  /** Set when a `withLock` waiter went ahead of a background one; the next turn is background's. */
-  backgroundOwed: boolean;
+  /** `withLock` grants in a row while background work waited. */
+  overtaken: number;
 }
+
+// Each background turn comes after at most this many foreground ones while both wait.
+const MAX_OVERTAKES = 8;
 
 /**
  * A `make` whose waiters form two FIFO lanes. On release a `withLock` waiter goes before
- * background ones, but after it overtakes one, the next release goes to background, so a steady
- * stream of foreground work still lets background drain at half the lock's turns. A holder is
- * never interrupted, and each lane keeps its own order. Not reentrant.
+ * background ones, but only `MAX_OVERTAKES` times in a row, so background still drains under a
+ * steady stream of foreground work. A holder is never interrupted, and each lane keeps its own
+ * order. Not reentrant.
  */
 export const makePriority = Effect.fn("KeyedLock.makePriority")(function* <Key>(): Effect.fn.Return<
   PriorityKeyedLock<Key>
@@ -95,13 +98,14 @@ export const makePriority = Effect.fn("KeyedLock.makePriority")(function* <Key>(
     const entry = entries.get(key);
     if (entry === undefined) return;
     const takeBackground =
-      entry.background.length > 0 && (entry.waiting.length === 0 || entry.backgroundOwed);
+      entry.background.length > 0 &&
+      (entry.waiting.length === 0 || entry.overtaken >= MAX_OVERTAKES);
     const next = takeBackground ? entry.background.shift() : entry.waiting.shift();
     if (next === undefined) {
       entries.delete(key);
       return;
     }
-    entry.backgroundOwed = !takeBackground && entry.background.length > 0;
+    entry.overtaken = takeBackground || entry.background.length === 0 ? 0 : entry.overtaken + 1;
     next.granted = true;
     Deferred.doneUnsafe(next.grant, Exit.void);
   };
@@ -109,7 +113,7 @@ export const makePriority = Effect.fn("KeyedLock.makePriority")(function* <Key>(
   const enqueue = (key: Key, background: boolean): PriorityWaiter | undefined => {
     const entry = entries.get(key);
     if (entry === undefined) {
-      entries.set(key, { waiting: [], background: [], backgroundOwed: false });
+      entries.set(key, { waiting: [], background: [], overtaken: 0 });
       return undefined;
     }
     const waiter: PriorityWaiter = { grant: Deferred.makeUnsafe<void>(), granted: false };

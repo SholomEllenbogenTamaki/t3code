@@ -216,7 +216,7 @@ describe("KeyedLock", () => {
             "key",
             record(`user:${index}`).pipe(
               Effect.andThen(
-                index < 4
+                index < 20
                   ? user(index + 1).pipe(Effect.forkDetach, Effect.asVoid)
                   : Deferred.succeed(lastUser, undefined),
               ),
@@ -229,13 +229,15 @@ describe("KeyedLock", () => {
         yield* release;
         yield* Fiber.joinAll([holder, ...syncs]);
         yield* Deferred.await(lastUser);
+        // Background gets a turn after every eight foreground ones.
+        const users = (from: number, to: number) =>
+          Array.from({ length: to - from + 1 }, (_, offset) => `user:${from + offset}`);
         assert.deepStrictEqual(yield* Ref.get(events), [
-          "user:1",
+          ...users(1, 8),
           "sync:1",
-          "user:2",
+          ...users(9, 16),
           "sync:2",
-          "user:3",
-          "user:4",
+          ...users(17, 20),
         ]);
       }),
     );
