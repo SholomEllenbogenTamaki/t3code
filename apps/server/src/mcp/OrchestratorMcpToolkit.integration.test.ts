@@ -9,6 +9,7 @@ import {
   MessageId,
   type ModelSelection,
   OrchestratorMcpDelegateTaskResult,
+  OrchestratorMcpTaskListResult,
   OrchestratorMcpThreadInterruptResult,
   OrchestratorMcpThreadSendResult,
   OrchestratorMcpThreadReadResult,
@@ -85,6 +86,7 @@ const decodeThreadRead = Schema.decodeUnknownEffect(OrchestratorMcpThreadReadRes
 const longFollowupResult = "Long delegated follow-up line. ".repeat(1_500);
 
 const decodeDelegateTaskResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
+const decodeTaskListResult = Schema.decodeUnknownEffect(OrchestratorMcpTaskListResult);
 const decodeThreadInterruptResult = Schema.decodeUnknownEffect(
   OrchestratorMcpThreadInterruptResult,
 );
@@ -479,6 +481,31 @@ describe("orchestrator MCP toolkit", () => {
         expect(followupTasks).toHaveLength(2);
         expect(followupTasks.every((task) => task.result === null)).toBe(true);
         expect(followupTasks.map((task) => task.id)).toEqual([
+          runningFollowup.taskId,
+          queuedFollowup.taskId,
+        ]);
+        const listedCall = yield* invoke("task_list", {});
+        const listed = yield* decodeTaskListResult(listedCall.structuredContent).pipe(Effect.orDie);
+        expect(listed.counts).toEqual({
+          open: 2,
+          completed: 1,
+          failed: 0,
+          cancelled: 0,
+          interrupted: 0,
+        });
+        expect(listed.tasks.map((task) => task.taskId)).toEqual([
+          delegated.taskId,
+          runningFollowup.taskId,
+          queuedFollowup.taskId,
+        ]);
+        expect(listed.tasks[0]).toMatchObject({
+          status: "completed",
+          workState: "result_available",
+        });
+        expect(listed.tasks[0]!.steps).toBeGreaterThan(0);
+        const openCall = yield* invoke("task_list", { status: "open" });
+        const open = yield* decodeTaskListResult(openCall.structuredContent).pipe(Effect.orDie);
+        expect(open.tasks.map((task) => task.taskId)).toEqual([
           runningFollowup.taskId,
           queuedFollowup.taskId,
         ]);

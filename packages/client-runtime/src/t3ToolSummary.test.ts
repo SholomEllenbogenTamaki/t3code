@@ -52,4 +52,28 @@ describe("summarizeT3ToolCalls", () => {
       failedCount: 0,
     });
   });
+
+  it("counts each task a batch delegation or bulk stop names", () => {
+    expect(
+      summarizeT3ToolCalls("delegate", [
+        completed(
+          { tasks: [{ task: "a" }, { task: "b" }, { task: "c" }] },
+          {
+            tasks: [
+              { index: 0, taskId: "task-a", status: "running" },
+              { index: 2, taskId: "task-c", status: "running" },
+            ],
+            failed: [{ index: 1, code: "provider_unavailable", message: "No provider." }],
+          },
+        ),
+        completed({ task: "d" }, { taskId: "task-d", status: "running" }),
+      ]).label,
+    ).toBe("Delegated 3 tasks");
+    expect(
+      summarizeT3ToolCalls("task-cancel", [
+        completed({ taskIds: ["task-a", "task-c"] }, { matched: 2, failed: [] }),
+        completed({ all: true }, { matched: 5, failed: [] }),
+      ]).label,
+    ).toBe("Requested cancellation of 7 tasks");
+  });
 });

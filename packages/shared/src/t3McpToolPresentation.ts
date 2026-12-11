@@ -231,6 +231,12 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
     ["Cancel", "Canceling", "Requested cancellation of", "a delegated task"],
     "task-cancel",
   ),
+  delegate_tasks: tool(["Delegate", "Delegating", "Delegated", "child tasks"], "delegate"),
+  task_list: tool(["List", "Listing", "Listed", "delegated tasks"], "task-status"),
+  task_cancel_many: tool(
+    ["Cancel", "Canceling", "Requested cancellation of", "delegated tasks"],
+    "task-cancel",
+  ),
   schedule_task: tool(["Schedule", "Scheduling", "Scheduled", "a task"], "schedule-create"),
   list_scheduled_tasks: tool(["List", "Listing", "Listed", "scheduled tasks"], "schedule-list"),
   update_scheduled_task: tool(
