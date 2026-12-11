@@ -211,6 +211,58 @@ it.effect(
     }),
 );
 
+it.effect(
+  "gives up on a turn-start baseline whose clean-repository probe outlasts the budget",
+  () =>
+    Effect.gen(function* () {
+      const scope: OrchestrationV2CheckpointScope = {
+        id: CheckpointScopeId.make("checkpoint-scope:slow-probe"),
+        threadId: ThreadId.make("thread:slow-probe"),
+        runId: RunId.make("run:slow-probe:1"),
+        nodeId: NodeId.make("node:slow-probe:1"),
+        parentScopeId: null,
+        providerThreadId: ProviderThreadId.make("provider-thread:slow-probe"),
+        kind: "root_run",
+        ordinalWithinParent: 0,
+        advancesAppRunCount: true,
+        cwd: "/repo/slow-probe",
+        createdAt: DateTime.makeUnsafe("2026-07-28T00:00:00.000Z"),
+      };
+      const layerTest = CheckpointService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            layerNoTrackedFolders,
+            Layer.mock(CheckpointStore.CheckpointStore)({
+              isGitRepository: () => Effect.succeed(true),
+              hasCheckpointRef: () => Effect.succeed(false),
+              // `git status` on a huge repository runs to its process timeout.
+              resolveCleanHead: () => Effect.sleep("30 seconds").pipe(Effect.as("a".repeat(40))),
+              captureHeadCheckpoint: () => Effect.void,
+              captureCheckpoint: () => Effect.succeed(null),
+            }),
+            // The folder is its repository's root, with no submodules.
+            FileSystem.layerNoop({ exists: (path) => Effect.succeed(path.endsWith(".git")) }),
+          ),
+        ),
+        Layer.provideMerge(NodeCrypto.layer),
+      );
+
+      yield* Effect.gen(function* () {
+        const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+        const baseline = yield* checkpoints
+          .captureBaseline({ scope, ordinalWithinScope: 0 })
+          .pipe(Effect.result, Effect.forkChild);
+        yield* TestClock.adjust("5 seconds");
+        const result = baseline.pollUnsafe();
+        assert.isDefined(result, "the baseline still waits on the probe");
+        const settled = yield* Fiber.join(baseline);
+        assert.strictEqual(settled._tag, "Failure");
+        if (settled._tag === "Failure") assert.isTrue(Cause.isTimeoutError(settled.failure.cause));
+      }).pipe(Effect.provide(layerTest));
+    }),
+);
+
 it.effect.each([
   { label: "a reused checkpoint", source: 2, copy: true, calls: ["copy"] },
   { label: "a declined copy", source: 2, copy: false, calls: ["copy", "snapshot"] },
@@ -245,6 +297,8 @@ it.effect.each([
               ),
             captureCheckpoint: () => record("snapshot").pipe(Effect.as(null)),
           }),
+          // A real lookup would race the test clock.
+          FileSystem.layerNoop({}),
         ),
       ),
       Layer.provideMerge(NodeCrypto.layer),

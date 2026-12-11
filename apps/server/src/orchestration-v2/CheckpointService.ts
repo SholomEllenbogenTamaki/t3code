@@ -415,12 +415,32 @@ export const layer: Layer.Layer<
     });
     // Both callers hold the workspace lock; post-turn captures always probe for recovery.
     const captureWorkspaceCheckpoint = Effect.fn("CheckpointService.captureWorkspaceCheckpoint")(
-      function* (input: CheckpointStore.CaptureCheckpointInput, baseline = false) {
-        const capture = checkpointStore.captureCheckpoint(input);
+      function* (
+        input: CheckpointStore.CaptureCheckpointInput,
+        baseline?: OrchestrationV2CheckpointScope,
+      ) {
+        // A baseline's clean-root probe can take as long as staging, so it shares the budget.
+        const capture =
+          baseline === undefined
+            ? checkpointStore.captureCheckpoint(input)
+            : resolveCleanRootHead(baseline).pipe(
+                Effect.flatMap((head) =>
+                  head === null
+                    ? checkpointStore.captureCheckpoint(input)
+                    : checkpointStore
+                        .captureHeadCheckpoint({
+                          cwd: input.cwd,
+                          checkpointRef: input.checkpointRef,
+                          head,
+                        })
+                        .pipe(Effect.as(null)),
+                ),
+              );
         const bounded: Effect.Effect<
           CheckpointStore.CheckpointRange | null,
           CheckpointStoreError | Cause.TimeoutError
-        > = baseline ? capture.pipe(Effect.timeout(BASELINE_CAPTURE_BUDGET)) : capture;
+        > =
+          baseline === undefined ? capture : capture.pipe(Effect.timeout(BASELINE_CAPTURE_BUDGET));
         return yield* bounded.pipe(
           Effect.tap(() =>
             Effect.andThen(
@@ -433,7 +453,7 @@ export const layer: Layer.Layer<
               ? Effect.gen(function* () {
                   const previous = yield* Cache.get(captureTimeouts, input.cwd);
                   yield* Cache.set(captureTimeouts, input.cwd, previous + 1);
-                  yield* noteCapture(input.cwd, !baseline);
+                  yield* noteCapture(input.cwd, baseline === undefined);
                 })
               : Effect.andThen(
                   Cache.invalidate(captureTimeouts, input.cwd),
@@ -566,29 +586,13 @@ export const layer: Layer.Layer<
 
           if (yield* skipBaselineAfterRepeatedTimeouts(input)) return;
 
-          const cleanHead = yield* resolveCleanRootHead(input.scope);
-          if (cleanHead !== null) {
-            return yield* checkpointStore
-              .captureHeadCheckpoint({ cwd: input.scope.cwd, checkpointRef, head: cleanHead })
-              .pipe(
-                Effect.timeout(BASELINE_CAPTURE_BUDGET),
-                Effect.tap(() =>
-                  Effect.andThen(
-                    Cache.invalidate(captureTimeouts, input.scope.cwd),
-                    noteCapture(input.scope.cwd, false),
-                  ),
-                ),
-                Effect.catchTags({ VcsUnsupportedOperationError: () => Effect.void }),
-              );
-          }
-
           yield* captureWorkspaceCheckpoint(
             {
               cwd: input.scope.cwd,
               checkpointRef,
               ...(input.excludePaths === undefined ? {} : { excludePaths: input.excludePaths }),
             },
-            true,
+            input.scope,
           ).pipe(
             Effect.catchTags({
               VcsUnsupportedOperationError: () => Effect.void,
