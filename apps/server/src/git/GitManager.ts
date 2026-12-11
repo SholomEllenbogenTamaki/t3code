@@ -4962,3 +4962,35 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(GitManager, make);
+
+export const layerTestWith = (overrides: Partial<GitManager["Service"]> = {}) => {
+  const unimplemented = (name: string) =>
+    Effect.fn(`GitManager.${name}`)(() =>
+      Effect.die(new Error(`GitManager.layerTestWith: ${name}`)),
+    );
+  return Layer.succeed(
+    GitManager,
+    GitManager.of({
+      createWorktree: unimplemented("createWorktree"),
+      updateWorktreeSubmodules: Effect.fn("GitManager.updateWorktreeSubmodules")(() => Effect.void),
+      localStatus: unimplemented("localStatus"),
+      remoteStatus: Effect.fn("GitManager.remoteStatus")(() => Effect.succeed(null)),
+      status: unimplemented("status"),
+      branchPullRequest: Effect.fn("GitManager.branchPullRequest")(() => Effect.succeed(null)),
+      commitPullRequest: Effect.fn("GitManager.commitPullRequest")(() => Effect.succeed(null)),
+      checkedOutPullRequest: Effect.fn("GitManager.checkedOutPullRequest")(() =>
+        Effect.succeed(false),
+      ),
+      pullRequestDetail: unimplemented("pullRequestDetail"),
+      invalidateLocalStatus: Effect.fn("GitManager.invalidateLocalStatus")(() => Effect.void),
+      invalidateRemoteStatus: Effect.fn("GitManager.invalidateRemoteStatus")(() => Effect.void),
+      invalidateStatus: Effect.fn("GitManager.invalidateStatus")(() => Effect.void),
+      resolvePullRequest: unimplemented("resolvePullRequest"),
+      preparePullRequestThread: unimplemented("preparePullRequestThread"),
+      runStackedAction: unimplemented("runStackedAction"),
+      createPullRequest: unimplemented("createPullRequest"),
+      subscribePullRequestStateChanges: Effect.succeed(Stream.empty),
+      ...overrides,
+    }),
+  );
+};

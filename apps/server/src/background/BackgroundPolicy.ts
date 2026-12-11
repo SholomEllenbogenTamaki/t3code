@@ -303,3 +303,39 @@ export const make = Effect.fn("background.policy.make")(function* () {
 });
 
 export const layer = Layer.effect(BackgroundPolicy, make());
+
+export const layerTestWith = (overrides: Partial<BackgroundPolicy["Service"]> = {}) => {
+  const epoch = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+  return Layer.succeed(
+    BackgroundPolicy,
+    BackgroundPolicy.of({
+      reportClientActivity: Effect.fn("BackgroundPolicy.reportClientActivity")(() => Effect.void),
+      removeRpcClient: Effect.fn("BackgroundPolicy.removeRpcClient")(() => Effect.void),
+      snapshot: Effect.succeed({
+        hostPower: {
+          source: "unknown",
+          idle: "false",
+          idleSeconds: 0,
+          locked: "false",
+          suspended: false,
+          onBattery: "false",
+          lowPowerMode: "false",
+          thermalState: "nominal",
+          stale: false,
+          updatedAt: epoch,
+        },
+        leases: [],
+        activeForegroundLeaseCount: 0,
+        activeScopeKeys: [],
+        shouldRunOpportunisticWork: true,
+        updatedAt: epoch,
+      }),
+      shouldRunScopeWork: Effect.fn("BackgroundPolicy.shouldRunScopeWork")(() =>
+        Effect.succeed(true),
+      ),
+      shouldRunOpportunisticWork: Effect.succeed(true),
+      shouldRunHostWork: Effect.succeed(true),
+      ...overrides,
+    }),
+  );
+};

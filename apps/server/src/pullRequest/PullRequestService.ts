@@ -4999,3 +4999,69 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(PullRequestService, make);
+
+export const layerTestWith = (overrides: Partial<PullRequestService["Service"]> = {}) => {
+  const unimplemented = (name: string) =>
+    Effect.fn(`PullRequestService.${name}`)(() =>
+      Effect.die(new Error(`PullRequestService.layerTestWith: ${name}`)),
+    );
+  return Layer.succeed(
+    PullRequestService,
+    PullRequestService.of({
+      list: unimplemented("list"),
+      listStats: unimplemented("listStats"),
+      filterOptions: unimplemented("filterOptions"),
+      routing: unimplemented("routing"),
+      routingIdentity: unimplemented("routingIdentity"),
+      withRoutingCredential: Effect.fn("PullRequestService.withRoutingCredential")(
+        <A, E, R>(_input: PullRequestRef, operation: Effect.Effect<A, E, R>) => operation,
+      ),
+      summary: unimplemented("summary"),
+      batchesReads: Effect.fn("PullRequestService.batchesReads")(() => Effect.succeed(true)),
+      stack: Effect.fn("PullRequestService.stack")(() => Effect.succeed(null)),
+      subscribeMerges: Effect.succeed(Stream.empty),
+      subscribeStateChanges: Effect.succeed(Stream.empty),
+      reportState: Effect.fn("PullRequestService.reportState")(() => Effect.void),
+      subscribeRefreshes: Stream.empty,
+      subscribeRefreshEvents: Stream.empty,
+      subscribeLinkedThreadRefreshes: Stream.empty,
+      notifyLinkedThreadsChanged: Effect.void,
+      refreshAfterTurn: Effect.fn("PullRequestService.refreshAfterTurn")(() => Effect.void),
+      withSharedProjectReads: Effect.fn("PullRequestService.withSharedProjectReads")(
+        <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
+      ),
+      detail: unimplemented("detail"),
+      preview: unimplemented("preview"),
+      checks: Effect.fn("PullRequestService.checks")(() => Effect.succeed(null)),
+      watchFingerprint: Effect.fn("PullRequestService.watchFingerprint")(() =>
+        Effect.succeed(null),
+      ),
+      activity: unimplemented("activity"),
+      changes: () => Stream.empty,
+      servesProject: Effect.fn("PullRequestService.servesProject")(() => Effect.succeed(false)),
+      addressedProject: Effect.fn("PullRequestService.addressedProject")(() => Effect.undefined),
+      threadComments: unimplemented("threadComments"),
+      diff: unimplemented("diff"),
+      diffFileContents: unimplemented("diffFileContents"),
+      filesViewed: unimplemented("filesViewed"),
+      setFilesViewed: Effect.fn("PullRequestService.setFilesViewed")(() => Effect.void),
+      changeBreakdown: unimplemented("changeBreakdown"),
+      runAction: unimplemented("runAction"),
+      checkLogs: unimplemented("checkLogs"),
+      rerunChecks: unimplemented("rerunChecks"),
+      update: Effect.fn("PullRequestService.update")(() => Effect.void),
+      comment: Effect.fn("PullRequestService.comment")(() => Effect.void),
+      updateComment: Effect.fn("PullRequestService.updateComment")(() => Effect.void),
+      submitReview: Effect.fn("PullRequestService.submitReview")(() => Effect.void),
+      replyToThread: Effect.fn("PullRequestService.replyToThread")(() => Effect.void),
+      setThreadResolution: Effect.fn("PullRequestService.setThreadResolution")(() => Effect.void),
+      setReaction: Effect.fn("PullRequestService.setReaction")(() => Effect.void),
+      reviewerCandidates: unimplemented("reviewerCandidates"),
+      requestReviewers: Effect.fn("PullRequestService.requestReviewers")(() => Effect.void),
+      labelCandidates: unimplemented("labelCandidates"),
+      setLabels: Effect.fn("PullRequestService.setLabels")(() => Effect.void),
+      invalidate: Effect.fn("PullRequestService.invalidate")(() => Effect.void),
+      ...overrides,
+    }),
+  );
+};

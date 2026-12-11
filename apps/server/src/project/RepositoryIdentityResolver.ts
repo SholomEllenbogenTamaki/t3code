@@ -458,3 +458,9 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
 export const layer = Layer.effect(RepositoryIdentityResolver, make()).pipe(
   Layer.provide(ProcessRunner.layer),
 );
+
+export const layerTestWith = (
+  resolve: RepositoryIdentityResolver["Service"]["resolve"] = Effect.fn(
+    "RepositoryIdentityResolver.resolve",
+  )(() => Effect.succeed(null)),
+) => Layer.succeed(RepositoryIdentityResolver, RepositoryIdentityResolver.of({ resolve }));

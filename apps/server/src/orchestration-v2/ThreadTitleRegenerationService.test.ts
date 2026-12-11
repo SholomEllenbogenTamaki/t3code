@@ -1,4 +1,4 @@
-import { assert, describe, it, vi } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   CommandId,
@@ -53,9 +53,17 @@ function makeHarness(
   } = {},
 ) {
   const layerDatabase = SqlitePersistence.layerMemory;
-  const generateThreadTitle = vi.fn(
-    options.generateTitle ?? (() => Effect.succeed({ title: "Generated title" })),
-  );
+  const generateTitleCalls: Array<
+    Parameters<TextGeneration.TextGeneration["Service"]["generateThreadTitle"]>[0]
+  > = [];
+  const baseGenerateTitle =
+    options.generateTitle ?? (() => Effect.succeed({ title: "Generated title" }));
+  const generateThreadTitle: TextGeneration.TextGeneration["Service"]["generateThreadTitle"] = (
+    input,
+  ) => {
+    generateTitleCalls.push(input);
+    return baseGenerateTitle(input);
+  };
   const layerOrchestrator = ProviderReplayHarness.layerWithRegistry(
     { name: "thread-title-regeneration" },
     ProviderAdapterRegistry.layerFromAdapters([adapter]),
@@ -98,7 +106,7 @@ function makeHarness(
       EffectOutbox.layer.pipe(Layer.provide(layerDatabase)),
       layerDatabase,
     ),
-    generateThreadTitle,
+    generateTitleCalls,
   };
 }
 
@@ -460,7 +468,7 @@ describe("ThreadTitleRegenerationService", () => {
 
           yield* titleRegeneration.execute({ threadId, requestId, kind: { type: "regenerate" } });
 
-          const call = harness.generateThreadTitle.mock.calls[index]?.[0];
+          const call = harness.generateTitleCalls[index];
           assert.equal(call?.previousTitle, "Seed title");
           assert.equal(call?.cwd, testCase.cwd);
           assert.include(call?.message, "USER:\nInvestigate the flaky login test");
@@ -511,7 +519,7 @@ describe("ThreadTitleRegenerationService", () => {
             kind: followUp ? { type: "initial", messageId } : { type: "regenerate" },
           });
 
-          const call = harness.generateThreadTitle.mock.calls[0]?.[0];
+          const call = harness.generateTitleCalls[0];
           assert.equal(call?.message, followUp ? "Try SQLite instead" : "");
           assert.equal(call?.forkSource?.title, "Seed title");
           assert.include(call?.forkSource?.history, "Move session storage from Redis to Postgres");
@@ -552,7 +560,7 @@ describe("ThreadTitleRegenerationService", () => {
 
         yield* titleRegeneration.execute({ threadId, requestId, kind: { type: "regenerate" } });
 
-        assert.equal(harness.generateThreadTitle.mock.calls.length, 1);
+        assert.equal(harness.generateTitleCalls.length, 1);
         const projection = yield* threads.getThreadProjection(threadId);
         assert.equal(projection.thread.title, "Seed title");
         assert.isNotOk(projection.thread.titleRegeneration);
@@ -596,7 +604,7 @@ describe("ThreadTitleRegenerationService", () => {
         yield* TestClock.adjust("1 minute");
         yield* Fiber.join(fiber);
 
-        assert.equal(harness.generateThreadTitle.mock.calls.length, 3);
+        assert.equal(harness.generateTitleCalls.length, 3);
       }).pipe(Effect.provide(harness.layer));
     }),
   );

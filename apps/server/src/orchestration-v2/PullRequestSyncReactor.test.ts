@@ -32,11 +32,14 @@ import * as Ref from "effect/Ref";
 import { TestClock } from "effect/testing";
 
 import * as GitManager from "../git/GitManager.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import * as ServerActivation from "../serverActivation.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as PullRequestSyncReactor from "./PullRequestSyncReactor.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { type PullRequestTestThread } from "./testkit/pullRequestFixtures.ts";
 
 const NOW = "2026-08-28T12:00:00.000Z";
@@ -172,11 +175,54 @@ interface HarnessOptions {
     input: PullRequestRef,
   ) => Effect.Effect<PullRequestStack | null, PullRequestOperationError>;
   readonly onSync?: (command: SyncCommand) => Effect.Effect<unknown>;
+  readonly persistDispatch?: boolean;
 }
+
+const seedThread = Effect.fn("seedPullRequestSyncThread")(function* (
+  projections: ProjectionStore.ProjectionStoreV2["Service"],
+  thread: PullRequestTestThread,
+  eventPrefix: string,
+) {
+  const createdAt = DateTime.makeUnsafe(thread.createdAt);
+  const updatedAt = DateTime.makeUnsafe(thread.updatedAt);
+  yield* projections.apply({
+    id: EventId.make(`${eventPrefix}:${thread.id}`),
+    type: "thread.created",
+    threadId: thread.id,
+    occurredAt: createdAt,
+    payload: {
+      createdBy: "user",
+      creationSource: "web",
+      id: thread.id,
+      projectId: thread.projectId,
+      title: thread.title,
+      providerInstanceId: thread.modelSelection.instanceId,
+      modelSelection: thread.modelSelection,
+      runtimeMode: thread.runtimeMode,
+      interactionMode: thread.interactionMode,
+      branch: thread.branch,
+      worktreePath: thread.worktreePath,
+      activeProviderThreadId: null,
+      lineage: {
+        parentThreadId: null,
+        relationshipToParent: null,
+        rootThreadId: thread.id,
+      },
+      forkedFrom: null,
+      pullRequests: thread.pullRequests,
+      createdAt,
+      updatedAt,
+      archivedAt: thread.archivedAt === null ? null : DateTime.makeUnsafe(thread.archivedAt),
+      settledOverride: thread.settledOverride,
+      settledAt: thread.settledAt === null ? null : DateTime.makeUnsafe(thread.settledAt),
+      lastVisitedAt: null,
+      deletedAt: null,
+    },
+  });
+});
 
 const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: HarnessOptions) {
   const activation = yield* Deferred.make<void>();
-  const snapshots = yield* Ref.make(options.snapshot);
   const snapshotReads = yield* Queue.unbounded<void>();
   const shellSnapshotReads = yield* Ref.make(0);
   const syncCommands = yield* Ref.make<ReadonlyArray<SyncCommand>>([]);
@@ -204,80 +250,99 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
       return yield* options.stack?.(input) ?? Effect.succeed(null);
     });
 
-  const dispatch: Orchestrator.OrchestratorV2Shape["dispatch"] = (command) => {
-    if (command.type === "thread.pull-request-link.sync") {
-      return Ref.update(syncCommands, (recorded) => [...recorded, command]).pipe(
-        Effect.andThen(options.onSync?.(command) ?? Effect.void),
-        Effect.as({ sequence: 1, storedEvents: [] }),
-      );
-    }
-    if (command.type === "thread.pull-request.link") {
-      return Ref.update(linkCommands, (recorded) => [...recorded, command]).pipe(
-        Effect.as({ sequence: 1, storedEvents: [] }),
-      );
-    }
-    if (command.type === "thread.pull-request-watch.checks-reopen") {
-      return Queue.offer(reopenCommands, command).pipe(
-        Effect.as({ sequence: 1, storedEvents: [] }),
-      );
-    }
-    return Effect.die(new Error(`Unexpected command: ${command.type}`));
-  };
+  const layerDatabase = SqlitePersistence.layerMemory;
+  const layerCore = ProviderReplayHarness.layerWithRegistry(
+    { name: "pr-sync-reactor" },
+    ProviderAdapterRegistry.layerFromAdapters([]),
+    { databaseLayer: layerDatabase, runEffectWorker: false },
+  );
+
+  const layerSeededProjections = Layer.effect(
+    ProjectionStore.ProjectionStoreV2,
+    Effect.gen(function* () {
+      const real = yield* ProjectionStore.ProjectionStoreV2;
+      for (const thread of options.snapshot.threads) {
+        yield* seedThread(real, thread, "seed:pr-sync").pipe(Effect.orDie);
+      }
+      return ProjectionStore.ProjectionStoreV2.of({
+        ...real,
+        getThreadsWithPullRequests: (threadId) =>
+          Queue.offer(snapshotReads, undefined).pipe(
+            Effect.andThen(real.getThreadsWithPullRequests(threadId)),
+          ),
+      });
+    }),
+  ).pipe(Layer.provide(layerCore));
+
+  const layerOrchestrator = Layer.effect(
+    Orchestrator.OrchestratorV2,
+    Effect.gen(function* () {
+      const real = yield* Orchestrator.OrchestratorV2;
+      const persistDispatch = options.persistDispatch ?? true;
+      const dispatch: Orchestrator.OrchestratorV2Shape["dispatch"] = (command) => {
+        if (command.type === "thread.pull-request-link.sync") {
+          return Ref.update(syncCommands, (recorded) => [...recorded, command]).pipe(
+            Effect.andThen(options.onSync?.(command) ?? Effect.void),
+            Effect.andThen(
+              persistDispatch
+                ? real.dispatch(command)
+                : Effect.succeed({ sequence: 1, storedEvents: [] }),
+            ),
+          );
+        }
+        if (command.type === "thread.pull-request.link") {
+          return Ref.update(linkCommands, (recorded) => [...recorded, command]).pipe(
+            Effect.andThen(
+              persistDispatch
+                ? real
+                    .dispatch(command)
+                    .pipe(Effect.orElseSucceed(() => ({ sequence: 1, storedEvents: [] })))
+                : Effect.succeed({ sequence: 1, storedEvents: [] }),
+            ),
+          );
+        }
+        if (command.type === "thread.pull-request-watch.checks-reopen") {
+          return Queue.offer(reopenCommands, command).pipe(
+            Effect.andThen(
+              persistDispatch
+                ? real
+                    .dispatch(command)
+                    .pipe(Effect.orElseSucceed(() => ({ sequence: 1, storedEvents: [] })))
+                : Effect.succeed({ sequence: 1, storedEvents: [] }),
+            ),
+          );
+        }
+        return Effect.die(new Error(`Unexpected command: ${command.type}`));
+      };
+      return Orchestrator.OrchestratorV2.of({
+        ...real,
+        getShellSnapshot: () =>
+          Ref.update(shellSnapshotReads, (count) => count + 1).pipe(
+            Effect.andThen(Effect.die(new Error("pull request sync must not read the shell"))),
+          ),
+        dispatch,
+        streamDomainEvents: Stream.fromQueue(domainEvents),
+      });
+    }),
+  ).pipe(Layer.provide(layerCore));
 
   const layerDependencies = Layer.mergeAll(
-    Layer.mock(PullRequestService.PullRequestService)({
-      withSharedProjectReads: (effect) => effect,
+    PullRequestService.layerTestWith({
       batchesReads: (input) => Effect.succeed(options.batchesReads?.(input) ?? true),
       summary,
       stack,
-      invalidate: options.invalidate ?? (() => Effect.void),
+      ...(options.invalidate === undefined ? {} : { invalidate: options.invalidate }),
       subscribeStateChanges: Effect.succeed(Stream.fromQueue(stateChanges)),
     }),
-    Layer.mock(GitManager.GitManager)({
-      subscribePullRequestStateChanges: Effect.succeed(Stream.empty),
-    }),
-    Layer.mock(ProjectionStore.ProjectionStoreV2)({
-      getThreadsWithPullRequests: (threadId) =>
-        Queue.offer(snapshotReads, undefined).pipe(
-          Effect.andThen(Ref.get(snapshots)),
-          Effect.map((snapshot) =>
-            snapshot.threads
-              .filter(
-                (thread) =>
-                  (threadId === undefined || thread.id === threadId) &&
-                  thread.archivedAt === null &&
-                  thread.pullRequests.length > 0,
-              )
-              .map((thread) => ({
-                id: thread.id,
-                projectId: thread.projectId,
-                lineage: {
-                  parentThreadId: null,
-                  relationshipToParent: null,
-                  rootThreadId: thread.id,
-                },
-                settledOverride: thread.settledOverride,
-                settledAt: thread.settledAt === null ? null : DateTime.makeUnsafe(thread.settledAt),
-                pullRequests: thread.pullRequests,
-              })),
-          ),
-        ),
-    }),
-    Layer.mock(Orchestrator.OrchestratorV2)({
-      getShellSnapshot: () =>
-        Ref.update(shellSnapshotReads, (count) => count + 1).pipe(
-          Effect.andThen(Effect.die(new Error("pull request sync must not read the shell"))),
-        ),
-      dispatch,
-      streamDomainEvents: Stream.fromQueue(domainEvents),
-    }),
+    GitManager.layerTestWith(),
+    layerSeededProjections,
+    layerOrchestrator,
     Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
   );
 
   return {
     activation,
-    snapshots,
     snapshotReads,
     shellSnapshotReads,
     syncCommands,
@@ -287,7 +352,10 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
     stackCalls,
     domainEvents,
     stateChanges,
-    layer: PullRequestSyncReactor.layer.pipe(Layer.provide(layerDependencies)),
+    layer: Layer.mergeAll(
+      layerSeededProjections,
+      PullRequestSyncReactor.layer.pipe(Layer.provide(layerDependencies)),
+    ),
   };
 });
 
@@ -394,27 +462,6 @@ function commandRan(
       input,
       ...(output === undefined ? {} : { output }),
     },
-  };
-}
-
-function applySync(
-  snapshot: TestShellSnapshot,
-  commands: ReadonlyArray<SyncCommand>,
-): TestShellSnapshot {
-  return {
-    ...snapshot,
-    snapshotSequence: snapshot.snapshotSequence + 1,
-    threads: snapshot.threads.map((thread) => ({
-      ...thread,
-      pullRequests: thread.pullRequests.map((link) => {
-        const command = commands.findLast(
-          (candidate) => candidate.threadId === thread.id && candidate.number === link.number,
-        );
-        return command === undefined
-          ? link
-          : { ...link, snapshot: command.snapshot, stack: command.stack };
-      }),
-    })),
   };
 }
 
@@ -534,7 +581,6 @@ describe("PullRequestSyncReactor", () => {
         const reactor = yield* startAndSweep(fixture);
         const firstSweep = yield* Ref.get(fixture.syncCommands);
         assert.strictEqual(firstSweep.length, 1);
-        yield* Ref.update(fixture.snapshots, (snapshot) => applySync(snapshot, firstSweep));
 
         yield* sweepAgain(fixture, reactor);
 
@@ -624,6 +670,7 @@ describe("PullRequestSyncReactor", () => {
       const state = yield* Ref.make<PullRequestSummary["state"]>("open");
       const invalidated = yield* Ref.make<ReadonlyArray<number>>([]);
       const fixture = yield* makeHarness({
+        persistDispatch: false,
         snapshot: makeSnapshot([
           makeThread("agent", { pullRequests: [makeLink(7, { state: "open" })] }),
         ]),
@@ -678,12 +725,12 @@ describe("PullRequestSyncReactor", () => {
       });
       yield* Effect.gen(function* () {
         const reactor = yield* startAndSweep(fixture);
-        yield* Ref.set(
-          fixture.snapshots,
-          makeSnapshot([
-            makeThread("closed", { pullRequests: [makeLink(2, { state: "closed" })] }),
-          ]),
-        );
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        yield* seedThread(
+          projections,
+          makeThread("closed", { pullRequests: [makeLink(2, { state: "closed" })] }),
+          "seed:pr-sync:closed",
+        ).pipe(Effect.orDie);
         const key = { host: "github.com", repository: "owner/repository", number: 2 };
         yield* reactor.requestSync(key);
         yield* Deferred.await(reading);
@@ -758,14 +805,19 @@ describe("PullRequestSyncReactor", () => {
         for (let index = 0; index < 15; index += 1) yield* sweepAgain(fixture, reactor);
         assert.deepStrictEqual(yield* Ref.get(fixture.summaryCalls), []);
 
-        yield* Ref.update(fixture.snapshots, (snapshot) => ({
-          ...snapshot,
-          threads: snapshot.threads.map((thread) => ({
-            ...thread,
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const current = yield* projections.getThread(threadId);
+        yield* projections.apply({
+          type: "thread.unsettled",
+          id: EventId.make("event:unsettled"),
+          threadId,
+          occurredAt: DateTime.makeUnsafe(NOW),
+          payload: {
+            ...current,
             settledOverride: null,
             settledAt: null,
-          })),
-        }));
+          },
+        });
         yield* sweepAgain(fixture, reactor);
         assert.deepStrictEqual(
           (yield* Ref.get(fixture.summaryCalls)).map((call) => call.number).toSorted(),
@@ -871,6 +923,7 @@ describe("PullRequestSyncReactor", () => {
           const failing = yield* Ref.make(true);
           const fixture = yield* makeHarness({
             snapshot: makeSnapshot([makeThread("one", { pullRequests: [failingGitLabLink] })]),
+            persistDispatch: false,
             summary: (input) =>
               Ref.get(failing).pipe(
                 Effect.flatMap((fails) =>
@@ -1000,6 +1053,7 @@ describe("PullRequestSyncReactor", () => {
         wakes: 0,
       };
       const fixture = yield* makeHarness({
+        persistDispatch: false,
         snapshot: makeSnapshot([
           makeThread("agent", {
             pullRequests: [
