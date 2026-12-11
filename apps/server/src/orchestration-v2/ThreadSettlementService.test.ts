@@ -52,6 +52,8 @@ import * as PendingSettleScripts from "./PendingSettleScripts.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
@@ -484,6 +486,74 @@ interface HarnessOptions {
   readonly projections?: ProjectionStore.ProjectionStoreV2Shape;
 }
 
+const seedSettlementThread = Effect.fn("seedSettlementThread")(function* (
+  projections: ProjectionStore.ProjectionStoreV2["Service"],
+  thread: SettlementShell,
+  prefix: string,
+) {
+  yield* projections.apply({
+    id: EventId.make(`${prefix}:thread:${thread.id}`),
+    type: "thread.created",
+    threadId: thread.id,
+    occurredAt: thread.createdAt,
+    payload: {
+      ...thread,
+      lastVisitedAt: thread.lastVisitedAt ?? null,
+    },
+  });
+  if (thread.latestUserMessageAt !== null) {
+    const messageId = MessageId.make(`${prefix}:msg:${thread.id}`);
+    yield* projections.apply({
+      id: EventId.make(`${prefix}:msg-event:${thread.id}`),
+      type: "message.updated",
+      threadId: thread.id,
+      occurredAt: thread.latestUserMessageAt,
+      payload: {
+        id: messageId,
+        threadId: thread.id,
+        runId: null,
+        nodeId: null,
+        role: "user",
+        createdBy: "user",
+        creationSource: "web",
+        text: "user message",
+        attachments: [],
+        streaming: false,
+        createdAt: thread.latestUserMessageAt,
+        updatedAt: thread.latestUserMessageAt,
+      },
+    });
+  }
+  if (thread.latestRunCompletedAt !== null && thread.latestRunCompletedAt !== undefined) {
+    const runId = RunId.make(`${prefix}:run:${thread.id}`);
+    yield* projections.apply({
+      id: EventId.make(`${prefix}:run-event:${thread.id}`),
+      type: "run.updated",
+      threadId: thread.id,
+      runId,
+      providerInstanceId: thread.providerInstanceId,
+      occurredAt: thread.latestRunCompletedAt,
+      payload: {
+        id: runId,
+        threadId: thread.id,
+        ordinal: 1,
+        providerInstanceId: thread.providerInstanceId,
+        modelSelection: thread.modelSelection,
+        providerThreadId: null,
+        userMessageId: MessageId.make(`${prefix}:run-msg:${thread.id}`),
+        rootNodeId: null,
+        activeAttemptId: null,
+        status: "completed",
+        requestedAt: thread.latestRunCompletedAt,
+        startedAt: thread.latestRunCompletedAt,
+        completedAt: thread.latestRunCompletedAt,
+        checkpointId: null,
+        contextHandoffId: null,
+      },
+    });
+  }
+});
+
 const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options: HarnessOptions) {
   const activation = yield* Deferred.make<void>();
   const snapshots = yield* Ref.make(options.snapshot);
@@ -576,84 +646,132 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
     ),
   });
 
-  const layerDependencies = Layer.mergeAll(
-    PendingSettleScripts.layer,
-    Layer.mock(ProjectStore.ProjectStoreV2)({
-      listShells: () => Ref.get(snapshots).pipe(Effect.map((snapshot) => snapshot.projects)),
-      getShell: (projectId) =>
-        Ref.get(snapshots).pipe(
-          Effect.map((snapshot) =>
-            Option.fromNullishOr(snapshot.projects.find((project) => project.id === projectId)),
-          ),
-        ),
-    }),
-    Layer.mock(ProjectionStore.ProjectionStoreV2)({
-      getThreadsWithPullRequests: (_threadId, readOptions) =>
-        Ref.get(snapshots).pipe(
-          Effect.map((snapshot) =>
-            snapshot.threads
-              .filter(
-                (thread) => readOptions?.includeArchived === true || thread.archivedAt === null,
-              )
-              .map((thread) => ({ ...thread, pullRequests: thread.pullRequests ?? [] })),
-          ),
-        ),
-      ...options.projections,
-      getSettlementCandidates: (threadId) =>
-        Ref.update(candidateReads, (reads) => [...reads, threadId]).pipe(
-          Effect.andThen(Ref.updateAndGet(snapshotReadCount, (count) => count + 1)),
-          Effect.tap((count) => Queue.offer(snapshotReads, count)),
-          Effect.andThen(
-            options.projections?.getSettlementCandidates(threadId) ??
-              Ref.get(snapshots).pipe(
-                Effect.map((snapshot) =>
-                  threadId === undefined
-                    ? snapshot.threads
-                    : snapshot.threads.filter((thread) => thread.id === threadId),
-                ),
-              ),
-          ),
-        ),
-      getThread: (threadId) => {
-        if (options.projections) return options.projections.getThread(threadId);
-        const thread = options.currentThreads?.find((candidate) => candidate.id === threadId);
-        return thread
-          ? Effect.succeed(thread)
-          : Effect.die(new Error(`Unexpected thread read: ${threadId}`));
-      },
-    }),
-    Layer.mock(Orchestrator.OrchestratorV2)({
-      streamDomainEvents: Stream.fromPubSub(domainEvents).pipe(
-        Stream.tap((event) => Queue.offer(observedEvents, event.id)),
+  const layerDatabase = Layer.unwrap(
+    Effect.serviceOption(SqlClient.SqlClient).pipe(
+      Effect.map(
+        Option.match({
+          onNone: () => SqlitePersistence.layerMemory,
+          onSome: (sql) => Layer.succeed(SqlClient.SqlClient, sql),
+        }),
       ),
-      dispatch,
+    ),
+  );
+  const layerProjects = ProjectStore.layer.pipe(Layer.provide(layerDatabase));
+  const layerCore = ProviderReplayHarness.layerWithRegistry(
+    { name: "thread-settlement" },
+    ProviderAdapterRegistry.layerFromAdapters([]),
+    { databaseLayer: layerDatabase, runEffectWorker: false },
+  );
+
+  const layerSeededProjects = Layer.effectDiscard(
+    Effect.gen(function* () {
+      const projectStore = yield* ProjectStore.ProjectStoreV2;
+      for (const [index, project] of options.snapshot.projects.entries()) {
+        yield* projectStore.apply({
+          sequence: index + 1,
+          eventId: EventId.make(`seed:settlement:project:${project.id}`),
+          aggregateKind: "project",
+          aggregateId: project.id,
+          occurredAt: project.createdAt,
+          commandId: null,
+          causationEventId: null,
+          correlationId: null,
+          metadata: {},
+          type: "project.created",
+          payload: {
+            projectId: project.id,
+            title: project.title,
+            workspaceRoot: project.workspaceRoot,
+            defaultModelSelection: project.defaultModelSelection,
+            scripts: project.scripts,
+            ...(project.trackedFolders === undefined
+              ? {}
+              : { trackedFolders: project.trackedFolders }),
+            createdAt: project.createdAt,
+            updatedAt: project.updatedAt,
+          },
+        });
+      }
+    }).pipe(Effect.orDie),
+  ).pipe(Layer.provideMerge(layerProjects));
+
+  const layerProjections = Layer.effect(
+    ProjectionStore.ProjectionStoreV2,
+    Effect.gen(function* () {
+      const base = options.projections ?? (yield* ProjectionStore.ProjectionStoreV2);
+      if (options.projections === undefined) {
+        for (const thread of options.snapshot.threads) {
+          yield* seedSettlementThread(base, thread, "seed:settlement").pipe(Effect.orDie);
+        }
+        for (const thread of options.currentThreads ?? []) {
+          yield* base
+            .apply({
+              id: EventId.make(`seed:settlement:current:${thread.id}`),
+              type: "thread.created",
+              threadId: thread.id,
+              occurredAt: thread.createdAt,
+              payload: thread,
+            })
+            .pipe(Effect.orDie);
+        }
+      }
+      return ProjectionStore.ProjectionStoreV2.of({
+        ...base,
+        getSettlementCandidates: (threadId) =>
+          Ref.update(candidateReads, (reads) => [...reads, threadId]).pipe(
+            Effect.andThen(Ref.updateAndGet(snapshotReadCount, (count) => count + 1)),
+            Effect.tap((count) => Queue.offer(snapshotReads, count)),
+            Effect.andThen(base.getSettlementCandidates(threadId)),
+          ),
+      });
     }),
-    Layer.mock(TerminalManager.TerminalManager)({
+  ).pipe(Layer.provide(layerCore));
+
+  const layerOrchestrator = Layer.effect(
+    Orchestrator.OrchestratorV2,
+    Effect.gen(function* () {
+      const real = yield* Orchestrator.OrchestratorV2;
+      return Orchestrator.OrchestratorV2.of({
+        ...real,
+        streamDomainEvents: Stream.fromPubSub(domainEvents).pipe(
+          Stream.tap((event) => Queue.offer(observedEvents, event.id)),
+        ),
+        dispatch,
+      });
+    }),
+  ).pipe(Layer.provide(layerCore));
+
+  const layerDependencies = Layer.mergeAll(
+    layerDatabase,
+    PendingSettleScripts.layer.pipe(Layer.provide(layerDatabase)),
+    layerSeededProjects,
+    layerProjections,
+    layerOrchestrator,
+    TerminalManager.layerTestWith({
       closeOnSettle: (input) =>
         Queue.offer(closedIdle, input).pipe(Effect.andThen(options.onCloseIdle?.() ?? Effect.void)),
       hasActiveSubprocess: (input) => options.hasActiveSubprocess?.(input) ?? Effect.succeed(false),
     }),
-    Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({
-      runForThread: (input) =>
-        Queue.offer(scriptRuns, input).pipe(
-          Effect.andThen(options.onScriptRun?.(input) ?? Effect.void),
-          Effect.map((result) => result ?? ({ status: "no-script" } as const)),
-        ),
-    }),
-    Layer.mock(GitManager.GitManager)({
+    ProjectSetupScriptRunner.layerTestWith((input) =>
+      Queue.offer(scriptRuns, input).pipe(
+        Effect.andThen(options.onScriptRun?.(input) ?? Effect.void),
+        Effect.map((result) => result ?? ({ status: "no-script" } as const)),
+      ),
+    ),
+    GitManager.layerTestWith({
       branchPullRequest,
       invalidateStatus: (cwd) => Ref.update(invalidatedCwds, (cwds) => [...cwds, cwd]),
     }),
-    Layer.mock(PullRequestService.PullRequestService)({
+    PullRequestService.layerTestWith({
       summary: pullRequestSummary,
       subscribeMerges: PubSub.subscribe(mergedPullRequests).pipe(
         Effect.map((subscription) => Stream.fromSubscription(subscription)),
       ),
       subscribeRefreshes: Stream.fromPubSub(pullRequestRefreshes),
     }),
-    Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({
-      resolve: options.resolveRepositoryIdentity ?? (() => Effect.succeed(null)),
-    }),
+    RepositoryIdentityResolver.layerTestWith(
+      options.resolveRepositoryIdentity ?? (() => Effect.succeed(null)),
+    ),
     Layer.succeed(ServerSettings.ServerSettingsService, serverSettings),
     Layer.succeed(ServerActivation.ServerActivation, Deferred.await(activation)),
     Layer.succeed(SecureRandom.SecureRandom, testCrypto),
@@ -673,20 +791,6 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
             ),
     }),
     Path.layer,
-  ).pipe(
-    // Reuse the test's database, so what a harness stores outlives it as across a restart.
-    Layer.provideMerge(
-      Layer.unwrap(
-        Effect.serviceOption(SqlClient.SqlClient).pipe(
-          Effect.map(
-            Option.match({
-              onNone: () => SqlitePersistence.layerMemory,
-              onSome: (sql) => Layer.succeed(SqlClient.SqlClient, sql),
-            }),
-          ),
-        ),
-      ),
-    ),
   );
 
   return {

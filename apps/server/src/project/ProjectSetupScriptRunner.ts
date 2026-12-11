@@ -719,3 +719,9 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(ProjectSetupScriptRunner, make);
+
+export const layerTestWith = (
+  runForThread: ProjectSetupScriptRunner["Service"]["runForThread"] = Effect.fn(
+    "ProjectSetupScriptRunner.runForThread",
+  )(() => Effect.succeed({ status: "no-script" } as const)),
+) => Layer.succeed(ProjectSetupScriptRunner, ProjectSetupScriptRunner.of({ runForThread }));

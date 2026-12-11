@@ -247,8 +247,6 @@
   "apps/server/src/orchestration-v2/FoundationPersistence.test.ts",
   "apps/server/src/orchestration-v2/ThreadFind.test.ts",
   "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts",
-  "apps/server/src/orchestration-v2/ThreadManagementService.test.ts",
-  "apps/server/src/orchestration-v2/ThreadSettlementService.test.ts",
   "apps/server/src/orchestration-v2/boundedSnapshotTransport.test.ts",
   "apps/server/src/orchestration-v2/http.test.ts",
   "apps/server/src/os-jank.test.ts",

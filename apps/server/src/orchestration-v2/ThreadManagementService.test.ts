@@ -38,8 +38,10 @@ import { traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
@@ -101,38 +103,98 @@ it("stamps authoritative provenance on commands that create threads or messages"
   expect(stamped).not.toHaveProperty("workflowRun");
 });
 
-const layerReceiptsTest = CommandReceiptStore.layer.pipe(
-  Layer.provide(SqlitePersistence.layerMemory),
-);
+const makeThreadManagementLayer = (options: {
+  readonly settingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
+  readonly orchestrator?: (
+    real: Orchestrator.OrchestratorV2Shape,
+  ) => Partial<Orchestrator.OrchestratorV2Shape>;
+  readonly sessions?: (
+    real: ProviderSessionManager.ProviderSessionManagerV2["Service"],
+  ) => Partial<ProviderSessionManager.ProviderSessionManagerV2["Service"]>;
+  readonly worktreeRestore?: Layer.Layer<ThreadWorktreeRestore>;
+  readonly agentScope?: Layer.Layer<never>;
+  readonly withLegacyImporter?: boolean;
+}) => {
+  const layerDatabase = SqlitePersistence.layerMemory;
+  const layerCore = ProviderReplayHarness.layerWithRegistry(
+    { name: "thread-management-test" },
+    ProviderAdapterRegistry.layerFromAdapters([]),
+    { databaseLayer: layerDatabase, runEffectWorker: false },
+  );
+  const layerOrchestrator = Layer.effect(
+    Orchestrator.OrchestratorV2,
+    Effect.gen(function* () {
+      const real = yield* Orchestrator.OrchestratorV2;
+      return Orchestrator.OrchestratorV2.of({
+        ...real,
+        ...options.orchestrator?.(real),
+      });
+    }),
+  ).pipe(Layer.provide(layerCore));
+  const layerSessions = Layer.effect(
+    ProviderSessionManager.ProviderSessionManagerV2,
+    Effect.gen(function* () {
+      const real = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      return ProviderSessionManager.ProviderSessionManagerV2.of({
+        ...real,
+        ...options.sessions?.(real),
+      });
+    }),
+  ).pipe(Layer.provide(layerCore));
+  const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
+  const layerLegacyImporter = LegacyV1ThreadImporter.layer.pipe(
+    Layer.provide(layerCore),
+    Layer.provide(layerDatabase),
+  );
+  const layerDefaultWorktreeRestore = Layer.succeed(ThreadWorktreeRestore, {
+    markSetupPending: () => Effect.void,
+    pendingSetup: () => Effect.undefined,
+    setupDone: () => Effect.void,
+    runSetupOnce: (_worktreePath, setup) => setup,
+    restoreLeased: () => Effect.void,
+    restore: () => Effect.void,
+  });
+  const baseServiceLayer = options.withLegacyImporter
+    ? Layer.fresh(ThreadManagementService.layerWithLegacyImporter).pipe(
+        Layer.provide(layerLegacyImporter),
+        Layer.provide(options.worktreeRestore ?? layerDefaultWorktreeRestore),
+      )
+    : Layer.fresh(ThreadManagementService.layer);
+  const withCoreDeps = baseServiceLayer.pipe(
+    Layer.provide(layerSessions),
+    Layer.provide(layerOrchestrator),
+    Layer.provide(options.settingsLayer ?? ServerSettings.layerTest()),
+    Layer.provideMerge(layerReceipts),
+  );
+  return options.agentScope === undefined
+    ? withCoreDeps
+    : withCoreDeps.pipe(Layer.provide(options.agentScope));
+};
 
 const layerDispatchChokepointTest =
   (settingsLayer: ReturnType<typeof ServerSettings.layerTest>) => (dispatched: Array<string>) =>
-    ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadRecords: () =>
-            Effect.succeed({
-              thread: {
-                id: ThreadId.make("thread:thread-management:chokepoint"),
-                projectId: ProjectId.make("project:thread-management:chokepoint"),
-                deletedAt: null,
-                modelSelection: {
-                  instanceId: ProviderInstanceId.make("codex_work"),
-                  model: "test",
-                },
+    makeThreadManagementLayer({
+      settingsLayer,
+      orchestrator: () => ({
+        getThreadRecords: () =>
+          Effect.succeed({
+            thread: {
+              id: ThreadId.make("thread:thread-management:chokepoint"),
+              projectId: ProjectId.make("project:thread-management:chokepoint"),
+              deletedAt: null,
+              modelSelection: {
+                instanceId: ProviderInstanceId.make("codex_work"),
+                model: "test",
               },
-            } as unknown as OrchestrationV2ThreadProjection),
-          dispatch: (command) =>
-            Effect.sync(() => {
-              dispatched.push(command.type);
-              return { sequence: 1, storedEvents: [] } as never;
-            }),
-        }),
-      ),
-      Layer.provide(settingsLayer),
-      Layer.provideMerge(layerReceiptsTest),
-    );
+            },
+          } as unknown as OrchestrationV2ThreadProjection),
+        dispatch: (command) =>
+          Effect.sync(() => {
+            dispatched.push(command.type);
+            return { sequence: 1, storedEvents: [] } as never;
+          }),
+      }),
+    });
 
 it.effect(
   "the dispatch chokepoint refuses a continuation message.dispatch on a project-disabled instance before reaching the orchestrator",
@@ -236,73 +298,62 @@ it.effect.each([
   const projectId = ProjectId.make("project:thread-management:worktree-gone");
   const threadId = ThreadId.make("thread:thread-management:worktree-gone");
   const dispatched: Array<string> = [];
-  const layerTest = ThreadManagementService.layerWithLegacyImporter.pipe(
-    Layer.provide(
-      Layer.succeed(ThreadWorktreeRestore, {
-        markSetupPending: () => Effect.void,
-        pendingSetup: () => Effect.undefined,
-        setupDone: () => Effect.void,
-        runSetupOnce: (_worktreePath, setup) => setup,
-        restoreLeased: () => Effect.void,
-        restore: () =>
-          Effect.fail(
-            new WorktreeRecreateError({
-              worktreePath: "/worktrees/gone",
-              branch: "t3/gone",
-              cause: new Error("branch_checked_out_in_worktree"),
-            }),
-          ),
-      }),
-    ),
-    Layer.provide(
-      Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
-        ensureTranscript: () => Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 }),
-      }),
-    ),
-    Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-    Layer.provide(
-      Layer.mock(Orchestrator.OrchestratorV2)({
-        getThreadRecords: () =>
-          Effect.succeed({
-            thread: {
-              id: threadId,
-              projectId,
-              deletedAt: null,
-              archivedAt: null,
-              worktreePath: "/worktrees/gone",
-              branch: "t3/gone",
-              modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
-            },
-            runs: running
-              ? [
-                  {
-                    id: RunId.make("run:thread-management:worktree-gone"),
-                    status: "running",
-                    activeAttemptId: "attempt:thread-management:worktree-gone",
-                  },
-                ]
-              : [],
-            providerTurns: running
-              ? [
-                  {
-                    runAttemptId: "attempt:thread-management:worktree-gone",
-                    status: "running",
-                  },
-                ]
-              : [],
-            messages: [],
-            turnItems: [],
-          } as unknown as OrchestrationV2ThreadProjection),
-        dispatch: (command) =>
-          Effect.sync(() => {
-            dispatched.push(command.type);
-            return { sequence: 1, storedEvents: [] } as never;
+  const layerTest = makeThreadManagementLayer({
+    withLegacyImporter: true,
+    worktreeRestore: Layer.succeed(ThreadWorktreeRestore, {
+      markSetupPending: () => Effect.void,
+      pendingSetup: () => Effect.undefined,
+      setupDone: () => Effect.void,
+      runSetupOnce: (_worktreePath, setup) => setup,
+      restoreLeased: () => Effect.void,
+      restore: () =>
+        Effect.fail(
+          new WorktreeRecreateError({
+            worktreePath: "/worktrees/gone",
+            branch: "t3/gone",
+            cause: new Error("branch_checked_out_in_worktree"),
           }),
-      }),
-    ),
-    Layer.provide(ServerSettings.layerTest()),
-    Layer.provideMerge(layerReceiptsTest),
-  );
+        ),
+    }),
+    orchestrator: () => ({
+      getThreadRecords: () =>
+        Effect.succeed({
+          thread: {
+            id: threadId,
+            projectId,
+            deletedAt: null,
+            archivedAt: null,
+            worktreePath: "/worktrees/gone",
+            branch: "t3/gone",
+            modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "test" },
+          },
+          runs: running
+            ? [
+                {
+                  id: RunId.make("run:thread-management:worktree-gone"),
+                  status: "running",
+                  activeAttemptId: "attempt:thread-management:worktree-gone",
+                },
+              ]
+            : [],
+          providerTurns: running
+            ? [
+                {
+                  runAttemptId: "attempt:thread-management:worktree-gone",
+                  status: "running",
+                },
+              ]
+            : [],
+          messages: [],
+          turnItems: [],
+        } as unknown as OrchestrationV2ThreadProjection),
+      dispatch: (command) =>
+        Effect.sync(() => {
+          dispatched.push(command.type);
+          return { sequence: 1, storedEvents: [] } as never;
+        }),
+    }),
+  });
 
   return Effect.gen(function* () {
     const threads = yield* ThreadManagementService.ThreadManagementService;
@@ -418,36 +469,31 @@ it.effect("waitForThread follows a restart continuation instead of the cut run",
     let pending = true;
     const stored = (sequence: number, event: object) =>
       ({ sequence, event: { threadId, ...event } }) as unknown as OrchestrationV2StoredEvent;
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadEventSequence: () => Effect.succeed(0),
-          restartContinuationPending: (run) => Effect.succeed(pending && run.id === runId),
-          awaitRestartContinuation: () => Effect.never,
-          streamStoredEventsFrom: (input) =>
-            input?.eventType === "run.updated"
-              ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
-                  Stream.drain,
-                  Stream.concat(Stream.fromQueue(events)),
-                )
-              : Stream.never,
-          getThreadRecords: (id, fields, filter) =>
-            store.getThreadRecords(id, fields, filter).pipe(
-              Effect.mapError(
-                (cause) => new Orchestrator.OrchestratorProjectionError({ threadId: id, cause }),
-              ),
-              Effect.tap((records) =>
-                "runs" in records && Array.isArray(records.runs)
-                  ? Queue.offer(reads, records.runs.length)
-                  : Effect.void,
-              ),
+    const layerTest = makeThreadManagementLayer({
+      orchestrator: () => ({
+        getThreadEventSequence: () => Effect.succeed(0),
+        restartContinuationPending: (run) => Effect.succeed(pending && run.id === runId),
+        awaitRestartContinuation: () => Effect.never,
+        streamStoredEventsFrom: (input) =>
+          input?.eventType === "run.updated"
+            ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                Stream.drain,
+                Stream.concat(Stream.fromQueue(events)),
+              )
+            : Stream.never,
+        getThreadRecords: (id, fields, filter) =>
+          store.getThreadRecords(id, fields, filter).pipe(
+            Effect.mapError(
+              (cause) => new Orchestrator.OrchestratorProjectionError({ threadId: id, cause }),
             ),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
+            Effect.tap((records) =>
+              "runs" in records && Array.isArray(records.runs)
+                ? Queue.offer(reads, records.runs.length)
+                : Effect.void,
+            ),
+          ),
+      }),
+    });
     const service = yield* ThreadManagementService.ThreadManagementService.pipe(
       Effect.provide(layerTest),
     );
@@ -539,36 +585,31 @@ it.effect("waitForThread can wait past an ended run for the thread's delegated w
     let subagents = [{ status: "running" }];
     const stored = (sequence: number, event: object) =>
       ({ sequence, event: { threadId, ...event } }) as unknown as OrchestrationV2StoredEvent;
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadEventSequence: () => Effect.succeed(0),
-          restartContinuationPending: () => Effect.succeed(false),
-          delegatedTaskResultPending: () => Effect.succeed(false),
-          streamStoredEventsFrom: (input) =>
-            input?.eventType === "subagent.updated"
-              ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
-                  Stream.drain,
-                  Stream.concat(Stream.fromQueue(events)),
-                )
-              : Stream.never,
-          getThreadRecords: () =>
-            Effect.sync(
-              () =>
-                ({
-                  thread: { id: threadId, projectId, deletedAt: null },
-                  runs,
-                  messages: [],
-                  subagents,
-                  providerThreads: [],
-                }) as unknown as OrchestrationV2ThreadProjection,
-            ),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
+    const layerTest = makeThreadManagementLayer({
+      orchestrator: () => ({
+        getThreadEventSequence: () => Effect.succeed(0),
+        restartContinuationPending: () => Effect.succeed(false),
+        delegatedTaskResultPending: () => Effect.succeed(false),
+        streamStoredEventsFrom: (input) =>
+          input?.eventType === "subagent.updated"
+            ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                Stream.drain,
+                Stream.concat(Stream.fromQueue(events)),
+              )
+            : Stream.never,
+        getThreadRecords: () =>
+          Effect.sync(
+            () =>
+              ({
+                thread: { id: threadId, projectId, deletedAt: null },
+                runs,
+                messages: [],
+                subagents,
+                providerThreads: [],
+              }) as unknown as OrchestrationV2ThreadProjection,
+          ),
+      }),
+    });
     const service = yield* ThreadManagementService.ThreadManagementService.pipe(
       Effect.provide(layerTest),
     );
@@ -629,37 +670,32 @@ it.effect("a run's delegated work does not include a message queued behind it", 
     let subagents: Array<object> = [];
     const stored = (sequence: number, event: object) =>
       ({ sequence, event: { threadId, ...event } }) as unknown as OrchestrationV2StoredEvent;
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadEventSequence: () => Effect.succeed(0),
-          restartContinuationPending: () => Effect.succeed(false),
-          delegatedTaskResultPending: () => Effect.succeed(false),
-          streamStoredEventsFrom: (input) =>
-            input?.eventType === "subagent.updated"
-              ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
-                  Stream.drain,
-                  Stream.concat(Stream.fromQueue(events)),
-                )
-              : Stream.never,
-          getThreadRecords: (_threadId, _fields, filter) =>
-            Effect.sync(
-              () =>
-                ({
-                  thread: { id: threadId, projectId, deletedAt: null },
-                  runs,
-                  // Only a read of the runs' own messages sees the send; the other reads monitor notices.
-                  messages: filter?.messageRunIds === undefined ? [] : messages,
-                  subagents,
-                  providerThreads: [],
-                }) as unknown as OrchestrationV2ThreadProjection,
-            ),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
+    const layerTest = makeThreadManagementLayer({
+      orchestrator: () => ({
+        getThreadEventSequence: () => Effect.succeed(0),
+        restartContinuationPending: () => Effect.succeed(false),
+        delegatedTaskResultPending: () => Effect.succeed(false),
+        streamStoredEventsFrom: (input) =>
+          input?.eventType === "subagent.updated"
+            ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                Stream.drain,
+                Stream.concat(Stream.fromQueue(events)),
+              )
+            : Stream.never,
+        getThreadRecords: (_threadId, _fields, filter) =>
+          Effect.sync(
+            () =>
+              ({
+                thread: { id: threadId, projectId, deletedAt: null },
+                runs,
+                // Only a read of the runs' own messages sees the send; the other reads monitor notices.
+                messages: filter?.messageRunIds === undefined ? [] : messages,
+                subagents,
+                providerThreads: [],
+              }) as unknown as OrchestrationV2ThreadProjection,
+          ),
+      }),
+    });
     const service = yield* ThreadManagementService.ThreadManagementService.pipe(
       Effect.provide(layerTest),
     );
@@ -713,27 +749,22 @@ it.effect("a run's delegated work excludes an earlier run's tasks, not a later r
     };
     // The earlier run's task is still running; a monitor update after the run lost its process.
     let monitorContinuationPending = true;
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadEventSequence: () => Effect.succeed(0),
-          restartContinuationPending: (pendingRun) =>
-            Effect.sync(() => pendingRun.id === monitorRunId && monitorContinuationPending),
-          streamStoredEventsFrom: () => Stream.never,
-          getThreadRecords: () =>
-            Effect.succeed({
-              thread: { id: threadId, projectId, deletedAt: null },
-              runs: [run(earlierRunId, 1), run(runId, 2), run(monitorRunId, 3)],
-              messages: [monitorNotice],
-              subagents: [{ runId: earlierRunId, status: "running" }],
-              providerThreads: [],
-            } as unknown as OrchestrationV2ThreadProjection),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
+    const layerTest = makeThreadManagementLayer({
+      orchestrator: () => ({
+        getThreadEventSequence: () => Effect.succeed(0),
+        restartContinuationPending: (pendingRun) =>
+          Effect.sync(() => pendingRun.id === monitorRunId && monitorContinuationPending),
+        streamStoredEventsFrom: () => Stream.never,
+        getThreadRecords: () =>
+          Effect.succeed({
+            thread: { id: threadId, projectId, deletedAt: null },
+            runs: [run(earlierRunId, 1), run(runId, 2), run(monitorRunId, 3)],
+            messages: [monitorNotice],
+            subagents: [{ runId: earlierRunId, status: "running" }],
+            providerThreads: [],
+          } as unknown as OrchestrationV2ThreadProjection),
+      }),
+    });
     const service = yield* ThreadManagementService.ThreadManagementService.pipe(
       Effect.provide(layerTest),
     );
@@ -790,36 +821,31 @@ it.effect("a run's delegated work follows its task results into later runs, not 
     let subagents: Array<object> = [{ runId, status: "completed" }];
     const stored = (sequence: number, event: object) =>
       ({ sequence, event: { threadId, ...event } }) as unknown as OrchestrationV2StoredEvent;
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadEventSequence: () => Effect.succeed(0),
-          restartContinuationPending: () => Effect.succeed(false),
-          delegatedTaskResultPending: () => Effect.succeed(false),
-          streamStoredEventsFrom: (input) =>
-            input?.eventType === "subagent.updated"
-              ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
-                  Stream.drain,
-                  Stream.concat(Stream.fromQueue(events)),
-                )
-              : Stream.never,
-          getThreadRecords: (_threadId, _fields, filter) =>
-            Effect.sync(
-              () =>
-                ({
-                  thread: { id: threadId, projectId, deletedAt: null },
-                  runs,
-                  messages: filter?.messageRunIds === undefined ? [] : messages,
-                  subagents,
-                  providerThreads: [],
-                }) as unknown as OrchestrationV2ThreadProjection,
-            ),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
+    const layerTest = makeThreadManagementLayer({
+      orchestrator: () => ({
+        getThreadEventSequence: () => Effect.succeed(0),
+        restartContinuationPending: () => Effect.succeed(false),
+        delegatedTaskResultPending: () => Effect.succeed(false),
+        streamStoredEventsFrom: (input) =>
+          input?.eventType === "subagent.updated"
+            ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                Stream.drain,
+                Stream.concat(Stream.fromQueue(events)),
+              )
+            : Stream.never,
+        getThreadRecords: (_threadId, _fields, filter) =>
+          Effect.sync(
+            () =>
+              ({
+                thread: { id: threadId, projectId, deletedAt: null },
+                runs,
+                messages: filter?.messageRunIds === undefined ? [] : messages,
+                subagents,
+                providerThreads: [],
+              }) as unknown as OrchestrationV2ThreadProjection,
+          ),
+      }),
+    });
     const service = yield* ThreadManagementService.ThreadManagementService.pipe(
       Effect.provide(layerTest),
     );
@@ -873,37 +899,32 @@ it.effect(
       const submitted: Array<unknown> = [];
       const stored = (sequence: number, event: object) =>
         ({ sequence, event: { threadId, ...event } }) as unknown as OrchestrationV2StoredEvent;
-      const layerTest = ThreadManagementService.layer.pipe(
-        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-        Layer.provide(
-          Layer.mock(Orchestrator.OrchestratorV2)({
-            getThreadEventSequence: () => Effect.succeed(0),
-            restartContinuationPending: () => Effect.succeed(false),
-            streamStoredEventsFrom: (input) =>
-              input?.eventType === "run.output-submitted"
-                ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
-                    Stream.drain,
-                    Stream.concat(Stream.fromQueue(events)),
-                  )
-                : Stream.never,
-            getThreadRecords: () =>
-              Effect.sync(
-                () =>
-                  ({
-                    thread: { id: threadId, projectId, deletedAt: null },
-                    runs,
-                  }) as unknown as OrchestrationV2ThreadProjection,
-              ),
-            dispatch: (command) =>
-              Effect.sync(() => {
-                submitted.push(command);
-                return { sequence: 1 } as never;
-              }),
-          }),
-        ),
-        Layer.provide(ServerSettings.layerTest()),
-        Layer.provide(layerReceiptsTest),
-      );
+      const layerTest = makeThreadManagementLayer({
+        orchestrator: () => ({
+          getThreadEventSequence: () => Effect.succeed(0),
+          restartContinuationPending: () => Effect.succeed(false),
+          streamStoredEventsFrom: (input) =>
+            input?.eventType === "run.output-submitted"
+              ? Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                  Stream.drain,
+                  Stream.concat(Stream.fromQueue(events)),
+                )
+              : Stream.never,
+          getThreadRecords: () =>
+            Effect.sync(
+              () =>
+                ({
+                  thread: { id: threadId, projectId, deletedAt: null },
+                  runs,
+                }) as unknown as OrchestrationV2ThreadProjection,
+            ),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              submitted.push(command);
+              return { sequence: 1 } as never;
+            }),
+        }),
+      });
       const service = yield* ThreadManagementService.ThreadManagementService.pipe(
         Effect.provide(layerTest),
       );
@@ -1018,29 +1039,22 @@ it.effect.each([
                 }),
             }),
       } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime;
-      const layerTest = ThreadManagementService.layer.pipe(
-        Layer.provide(
-          Layer.mergeAll(
-            Layer.mock(Orchestrator.OrchestratorV2)({
-              getThreadRecords: () =>
-                Effect.succeed({
-                  thread: {
-                    id: threadId,
-                    deletedAt: null,
-                    activeProviderThreadId: providerThreadId,
-                  },
-                  providerThreads: [providerThread],
-                } as unknown as OrchestrationV2ThreadProjection),
-            }),
-            Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-              get: () =>
-                Effect.succeed(state === "no-session" ? Option.none() : Option.some(runtime)),
-            }),
-          ),
-        ),
-        Layer.provide(ServerSettings.layerTest()),
-        Layer.provide(layerReceiptsTest),
-      );
+      const layerTest = makeThreadManagementLayer({
+        orchestrator: () => ({
+          getThreadRecords: () =>
+            Effect.succeed({
+              thread: {
+                id: threadId,
+                deletedAt: null,
+                activeProviderThreadId: providerThreadId,
+              },
+              providerThreads: [providerThread],
+            } as unknown as OrchestrationV2ThreadProjection),
+        }),
+        sessions: () => ({
+          get: () => Effect.succeed(state === "no-session" ? Option.none() : Option.some(runtime)),
+        }),
+      });
       const result = yield* Effect.gen(function* () {
         const service = yield* ThreadManagementService.ThreadManagementService;
         return yield* service
@@ -1107,87 +1121,81 @@ it.effect.each([
     const dispatched: Array<string> = [];
     // The notification starts after the completed run was observed, before settlement commits.
     let raced = false;
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadEventSequence: () =>
-            Effect.sync(() => {
-              if (followUp === "replayed-notification" && sequenceReads++ === 2) sequence = 1;
-              return sequence;
-            }),
-          restartContinuationPending: () => Effect.succeed(false),
-          streamStoredEventsFrom: (input) =>
-            input?.throughSequence !== undefined
-              ? Stream.empty
-              : Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
-                  Stream.drain,
-                  Stream.concat(Stream.fromQueue(events)),
+    const layerTest = makeThreadManagementLayer({
+      orchestrator: () => ({
+        getThreadEventSequence: () =>
+          Effect.sync(() => {
+            if (followUp === "replayed-notification" && sequenceReads++ === 2) sequence = 1;
+            return sequence;
+          }),
+        restartContinuationPending: () => Effect.succeed(false),
+        streamStoredEventsFrom: (input) =>
+          input?.throughSequence !== undefined
+            ? Stream.empty
+            : Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+                Stream.drain,
+                Stream.concat(Stream.fromQueue(events)),
+              ),
+        getThreadRecords: (_threadId, _fields, filter) =>
+          Effect.sync(
+            () =>
+              ({
+                thread: { id: threadId, projectId, deletedAt: null },
+                runs: raced ? [...runs, nextRun] : runs,
+                turnItems: [],
+                messages: [
+                  { id: MessageId.make("original"), runId, role: "user" as const },
+                  {
+                    id: nextRun.userMessageId,
+                    runId: followUp === "promoted-to-steer" ? runId : followUpId,
+                    role: "user" as const,
+                    ...(followUp.endsWith("notification") ? { notification: {} } : {}),
+                    ...(followUp.endsWith("delegated") ? { delegatedCompletion: {} } : {}),
+                  },
+                  { id: MessageId.make("reply"), runId: followUpId, role: "assistant" as const },
+                  ...(followUp === "steered-notification"
+                    ? [
+                        {
+                          id: MessageId.make("user-steer"),
+                          runId: followUpId,
+                          role: "user" as const,
+                        },
+                      ]
+                    : []),
+                ].filter(
+                  (message) =>
+                    (filter?.messageIds === undefined || filter.messageIds.includes(message.id)) &&
+                    (filter?.messageRunIds === undefined ||
+                      filter.messageRunIds.includes(message.runId)) &&
+                    (filter?.messageRoles === undefined ||
+                      filter.messageRoles.includes(message.role)),
                 ),
-          getThreadRecords: (_threadId, _fields, filter) =>
-            Effect.sync(
-              () =>
-                ({
-                  thread: { id: threadId, projectId, deletedAt: null },
-                  runs: raced ? [...runs, nextRun] : runs,
-                  turnItems: [],
-                  messages: [
-                    { id: MessageId.make("original"), runId, role: "user" as const },
-                    {
-                      id: nextRun.userMessageId,
-                      runId: followUp === "promoted-to-steer" ? runId : followUpId,
-                      role: "user" as const,
-                      ...(followUp.endsWith("notification") ? { notification: {} } : {}),
-                      ...(followUp.endsWith("delegated") ? { delegatedCompletion: {} } : {}),
-                    },
-                    { id: MessageId.make("reply"), runId: followUpId, role: "assistant" as const },
-                    ...(followUp === "steered-notification"
-                      ? [
-                          {
-                            id: MessageId.make("user-steer"),
-                            runId: followUpId,
-                            role: "user" as const,
-                          },
-                        ]
-                      : []),
-                  ].filter(
-                    (message) =>
-                      (filter?.messageIds === undefined ||
-                        filter.messageIds.includes(message.id)) &&
-                      (filter?.messageRunIds === undefined ||
-                        filter.messageRunIds.includes(message.runId)) &&
-                      (filter?.messageRoles === undefined ||
-                        filter.messageRoles.includes(message.role)),
-                  ),
-                }) as unknown as OrchestrationV2ThreadProjection,
-            ),
-          dispatch: (command) =>
-            Effect.gen(function* () {
-              if (followUp !== "none" && !raced) {
-                raced = true;
-                rejectedCommandId = command.commandId;
-                return yield* new Orchestrator.OrchestratorDispatchError({
-                  commandId: command.commandId,
-                  commandType: command.type,
-                  cause: "Thread is still running",
-                });
-              }
-              if (followUp === "replayed-notification" && command.commandId === rejectedCommandId) {
-                yield* Deferred.succeed(replayRejected, undefined);
-                return yield* new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
-                  commandId: command.commandId,
-                  commandType: command.type,
-                  detail: "Thread is still running",
-                });
-              }
-              dispatched.push(command.type);
-              return { sequence: 1, storedEvents: [] } as never;
-            }),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
+              }) as unknown as OrchestrationV2ThreadProjection,
+          ),
+        dispatch: (command) =>
+          Effect.gen(function* () {
+            if (followUp !== "none" && !raced) {
+              raced = true;
+              rejectedCommandId = command.commandId;
+              return yield* new Orchestrator.OrchestratorDispatchError({
+                commandId: command.commandId,
+                commandType: command.type,
+                cause: "Thread is still running",
+              });
+            }
+            if (followUp === "replayed-notification" && command.commandId === rejectedCommandId) {
+              yield* Deferred.succeed(replayRejected, undefined);
+              return yield* new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
+                commandId: command.commandId,
+                commandType: command.type,
+                detail: "Thread is still running",
+              });
+            }
+            dispatched.push(command.type);
+            return { sequence: 1, storedEvents: [] } as never;
+          }),
+      }),
+    });
     const service = yield* ThreadManagementService.ThreadManagementService.pipe(
       Effect.provide(layerTest),
     );
@@ -1234,42 +1242,37 @@ it.effect.each(["steer"] as const)(
       const runId = RunId.make("run:thread-management:settle-after-steer");
       yield* TestClock.adjust(Duration.millis(60_000));
       const dispatched: Array<string> = [];
-      const layerTest = ThreadManagementService.layer.pipe(
-        Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-        Layer.provide(
-          Layer.mock(Orchestrator.OrchestratorV2)({
-            getThreadEventSequence: () => Effect.succeed(0),
-            restartContinuationPending: () => Effect.succeed(false),
-            streamStoredEventsFrom: () => Stream.empty,
-            getThreadRecords: () =>
-              Effect.succeed({
-                thread: { id: threadId, projectId, deletedAt: null },
-                runs: [{ id: runId, ordinal: 1, status: "completed", userMessageId: "original" }],
-                messages: [
-                  { id: "original", runId, role: "user" },
-                  { id: "steered", runId, role: "user" },
-                ],
-                turnItems: [
-                  {
-                    runId,
-                    type: "user_message",
-                    inputIntent,
-                    status: "completed",
-                    createdAt: "1970-01-01T00:01:30.000Z",
-                    completedAt: "1970-01-01T00:01:30.000Z",
-                  },
-                ],
-              } as unknown as OrchestrationV2ThreadProjection),
-            dispatch: (command) =>
-              Effect.sync(() => {
-                dispatched.push(command.type);
-                return { sequence: 1, storedEvents: [] } as never;
-              }),
-          }),
-        ),
-        Layer.provide(ServerSettings.layerTest()),
-        Layer.provide(layerReceiptsTest),
-      );
+      const layerTest = makeThreadManagementLayer({
+        orchestrator: () => ({
+          getThreadEventSequence: () => Effect.succeed(0),
+          restartContinuationPending: () => Effect.succeed(false),
+          streamStoredEventsFrom: () => Stream.empty,
+          getThreadRecords: () =>
+            Effect.succeed({
+              thread: { id: threadId, projectId, deletedAt: null },
+              runs: [{ id: runId, ordinal: 1, status: "completed", userMessageId: "original" }],
+              messages: [
+                { id: "original", runId, role: "user" },
+                { id: "steered", runId, role: "user" },
+              ],
+              turnItems: [
+                {
+                  runId,
+                  type: "user_message",
+                  inputIntent,
+                  status: "completed",
+                  createdAt: "1970-01-01T00:01:30.000Z",
+                  completedAt: "1970-01-01T00:01:30.000Z",
+                },
+              ],
+            } as unknown as OrchestrationV2ThreadProjection),
+          dispatch: (command) =>
+            Effect.sync(() => {
+              dispatched.push(command.type);
+              return { sequence: 1, storedEvents: [] } as never;
+            }),
+        }),
+      });
       const service = yield* ThreadManagementService.ThreadManagementService.pipe(
         Effect.provide(layerTest),
       );
@@ -1313,65 +1316,57 @@ it.effect.each([
     const dispatched: Array<OrchestrationV2Command | { readonly type: string }> = [];
     const teardowns: Array<string> = [];
     const tornDown = yield* Deferred.make<void>();
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(
-        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-          isLive: () => Effect.succeed(true),
-          otherWorkingThreads: () => Effect.succeed(others.map((id) => ThreadId.make(id))),
-          releaseUnlessBusy: () =>
-            Effect.sync(() => teardowns.push("release")).pipe(
-              Effect.andThen(
-                "releaseHangs" in row ? Effect.never : Effect.succeed(!("siblingBusy" in row)),
-              ),
+    const layerTest = makeThreadManagementLayer({
+      sessions: () => ({
+        isLive: () => Effect.succeed(true),
+        otherWorkingThreads: () => Effect.succeed(others.map((id) => ThreadId.make(id))),
+        releaseUnlessBusy: () =>
+          Effect.sync(() => teardowns.push("release")).pipe(
+            Effect.andThen(
+              "releaseHangs" in row ? Effect.never : Effect.succeed(!("siblingBusy" in row)),
             ),
-          detach: () =>
-            Effect.sync(() => teardowns.push("detach")).pipe(
-              Effect.andThen(Deferred.succeed(tornDown, undefined)),
-              Effect.asVoid,
-            ),
-        }),
-      ),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadRecords: () =>
-            Effect.succeed({
-              thread: { id: threadId, deletedAt: null },
-              runs: [
-                {
-                  id: runId,
-                  ordinal: 1,
-                  status: "settledRun" in row ? "completed" : "running",
-                  activeAttemptId: "attempt",
-                },
-                // A queued follow-up neither supersedes the request nor becomes the target.
-                { id: RunId.make("run:queued-follow-up"), ordinal: 2, status: "queued" },
-              ],
-              providerThreads: [{ id: providerThreadId, appThreadId: threadId, providerSessionId }],
-              providerTurns: [
-                {
-                  id: "provider-turn:force-stop",
-                  providerThreadId,
-                  runAttemptId: "attempt",
-                  status: "settledRun" in row ? "completed" : "running",
-                },
-              ],
-            } as unknown as OrchestrationV2ThreadProjection),
-          dispatch: (command) =>
-            Effect.sync(() => {
-              dispatched.push(command);
-              return { sequence: 1, storedEvents: [] } as never;
-            }),
-        }),
-      ),
-      Layer.provide(
-        Layer.succeed(AgentScope, {
-          ...AgentScope.defaultValue(),
-          kill: () => Effect.succeed(killed),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
+          ),
+        detach: () =>
+          Effect.sync(() => teardowns.push("detach")).pipe(
+            Effect.andThen(Deferred.succeed(tornDown, undefined)),
+            Effect.asVoid,
+          ),
+      }),
+      orchestrator: () => ({
+        getThreadRecords: () =>
+          Effect.succeed({
+            thread: { id: threadId, deletedAt: null },
+            runs: [
+              {
+                id: runId,
+                ordinal: 1,
+                status: "settledRun" in row ? "completed" : "running",
+                activeAttemptId: "attempt",
+              },
+              // A queued follow-up neither supersedes the request nor becomes the target.
+              { id: RunId.make("run:queued-follow-up"), ordinal: 2, status: "queued" },
+            ],
+            providerThreads: [{ id: providerThreadId, appThreadId: threadId, providerSessionId }],
+            providerTurns: [
+              {
+                id: "provider-turn:force-stop",
+                providerThreadId,
+                runAttemptId: "attempt",
+                status: "settledRun" in row ? "completed" : "running",
+              },
+            ],
+          } as unknown as OrchestrationV2ThreadProjection),
+        dispatch: (command) =>
+          Effect.sync(() => {
+            dispatched.push(command);
+            return { sequence: 1, storedEvents: [] } as never;
+          }),
+      }),
+      agentScope: Layer.succeed(AgentScope, {
+        ...AgentScope.defaultValue(),
+        kill: () => Effect.succeed(killed),
+      }),
+    });
     yield* Effect.gen(function* () {
       const service = yield* ThreadManagementService.ThreadManagementService;
       const stopping = yield* service.forceStopThread({ threadId, runId }).pipe(Effect.forkChild);
@@ -1394,31 +1389,24 @@ it.effect("Force stop refuses once a newer run has started, before killing anyth
   Effect.gen(function* () {
     const threadId = ThreadId.make("thread:thread-management:force-stop-superseded");
     let killed = false;
-    const layerTest = ThreadManagementService.layer.pipe(
-      Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
-      Layer.provide(
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          getThreadRecords: () =>
-            Effect.succeed({
-              thread: { id: threadId, deletedAt: null },
-              runs: [
-                { id: RunId.make("run:stopped"), ordinal: 1, status: "running" },
-                { id: RunId.make("run:newer"), ordinal: 2, status: "running" },
-              ],
-              providerThreads: [],
-              providerTurns: [],
-            } as unknown as OrchestrationV2ThreadProjection),
-        }),
-      ),
-      Layer.provide(
-        Layer.succeed(AgentScope, {
-          ...AgentScope.defaultValue(),
-          kill: () => Effect.sync(() => (killed = true)),
-        }),
-      ),
-      Layer.provide(ServerSettings.layerTest()),
-      Layer.provide(layerReceiptsTest),
-    );
+    const layerTest = makeThreadManagementLayer({
+      orchestrator: () => ({
+        getThreadRecords: () =>
+          Effect.succeed({
+            thread: { id: threadId, deletedAt: null },
+            runs: [
+              { id: RunId.make("run:stopped"), ordinal: 1, status: "running" },
+              { id: RunId.make("run:newer"), ordinal: 2, status: "running" },
+            ],
+            providerThreads: [],
+            providerTurns: [],
+          } as unknown as OrchestrationV2ThreadProjection),
+      }),
+      agentScope: Layer.succeed(AgentScope, {
+        ...AgentScope.defaultValue(),
+        kill: () => Effect.sync(() => (killed = true)),
+      }),
+    });
     const error = yield* Effect.gen(function* () {
       const service = yield* ThreadManagementService.ThreadManagementService;
       return yield* Effect.flip(

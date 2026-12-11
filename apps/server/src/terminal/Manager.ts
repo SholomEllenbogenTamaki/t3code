@@ -4994,3 +4994,44 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
 export const layer = (deriveConfigMap: typeof deriveProviderInstanceConfigMap) =>
   Layer.effect(TerminalManager, make(deriveConfigMap)).pipe(Layer.provide(ProcessRunner.layer));
+
+export const layerTestWith = (overrides: Partial<TerminalManager["Service"]> = {}) => {
+  const unimplemented = (name: string) =>
+    Effect.fn(`TerminalManager.${name}`)(() =>
+      Effect.die(new Error(`TerminalManager.layerTestWith: ${name}`)),
+    );
+  const noopUnsubscribe = () => {};
+  return Layer.succeed(
+    TerminalManager,
+    TerminalManager.of({
+      open: unimplemented("open"),
+      getShell: unimplemented("getShell"),
+      attachStream: Effect.fn("TerminalManager.attachStream")(() =>
+        Effect.succeed(noopUnsubscribe),
+      ),
+      attachOutputStream: () => Stream.empty,
+      observeStream: Effect.fn("TerminalManager.observeStream")(() =>
+        Effect.succeed(noopUnsubscribe),
+      ),
+      resyncStream: Effect.fn("TerminalManager.resyncStream")(() =>
+        Effect.succeed(noopUnsubscribe),
+      ),
+      write: Effect.fn("TerminalManager.write")(() => Effect.void),
+      writeAuthorized: Effect.fn("TerminalManager.writeAuthorized")(() => Effect.succeed(false)),
+      resize: Effect.fn("TerminalManager.resize")(() => Effect.void),
+      clear: Effect.fn("TerminalManager.clear")(() => Effect.void),
+      close: Effect.fn("TerminalManager.close")(() => Effect.void),
+      closeOnSettle: Effect.fn("TerminalManager.closeOnSettle")(() => Effect.void),
+      closeIdle: Effect.fn("TerminalManager.closeIdle")(() => Effect.void),
+      hasActiveSubprocess: Effect.fn("TerminalManager.hasActiveSubprocess")(() =>
+        Effect.succeed(false),
+      ),
+      subscribe: Effect.fn("TerminalManager.subscribe")(() => Effect.succeed(noopUnsubscribe)),
+      listMetadata: Effect.succeed([]),
+      subscribeMetadata: Effect.fn("TerminalManager.subscribeMetadata")(() =>
+        Effect.succeed(noopUnsubscribe),
+      ),
+      ...overrides,
+    }),
+  );
+};
