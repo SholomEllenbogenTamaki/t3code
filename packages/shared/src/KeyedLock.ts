@@ -1,4 +1,6 @@
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as FiberSet from "effect/FiberSet";
 import * as Ref from "effect/Ref";
 import type * as Scope from "effect/Scope";
@@ -55,6 +57,101 @@ export const make = Effect.fn("KeyedLock.make")(function* <Key>(): Effect.fn.Ret
       ),
     activeKeys: Effect.map(Ref.get(locks), (current) => Array.from(current.keys())),
   } satisfies KeyedLock<Key>;
+});
+
+export interface PriorityKeyedLock<Key> extends KeyedLock<Key> {
+  /** `withLock` for work nobody waits on: a waiting `withLock` caller is let in first. */
+  readonly withBackgroundLock: <A, E, R>(
+    key: Key,
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E, R>;
+}
+
+interface PriorityWaiter {
+  readonly grant: Deferred.Deferred<void>;
+  granted: boolean;
+}
+
+interface PriorityEntry {
+  readonly waiting: Array<PriorityWaiter>;
+  readonly background: Array<PriorityWaiter>;
+  /** Set when a `withLock` waiter went ahead of a background one; the next turn is background's. */
+  backgroundOwed: boolean;
+}
+
+/**
+ * A `make` whose waiters form two FIFO lanes. On release a `withLock` waiter goes before
+ * background ones, but after it overtakes one, the next release goes to background, so a steady
+ * stream of foreground work still lets background drain at half the lock's turns. A holder is
+ * never interrupted, and each lane keeps its own order. Not reentrant.
+ */
+export const makePriority = Effect.fn("KeyedLock.makePriority")(function* <Key>(): Effect.fn.Return<
+  PriorityKeyedLock<Key>
+> {
+  // Present while held; the holder is implicit.
+  const entries = new Map<Key, PriorityEntry>();
+
+  const handOff = (key: Key) => {
+    const entry = entries.get(key);
+    if (entry === undefined) return;
+    const takeBackground =
+      entry.background.length > 0 && (entry.waiting.length === 0 || entry.backgroundOwed);
+    const next = takeBackground ? entry.background.shift() : entry.waiting.shift();
+    if (next === undefined) {
+      entries.delete(key);
+      return;
+    }
+    entry.backgroundOwed = !takeBackground && entry.background.length > 0;
+    next.granted = true;
+    Deferred.doneUnsafe(next.grant, Exit.void);
+  };
+
+  const enqueue = (key: Key, background: boolean): PriorityWaiter | undefined => {
+    const entry = entries.get(key);
+    if (entry === undefined) {
+      entries.set(key, { waiting: [], background: [], backgroundOwed: false });
+      return undefined;
+    }
+    const waiter: PriorityWaiter = { grant: Deferred.makeUnsafe<void>(), granted: false };
+    (background ? entry.background : entry.waiting).push(waiter);
+    return waiter;
+  };
+
+  const abandon = (key: Key, waiter: PriorityWaiter) =>
+    Effect.sync(() => {
+      if (waiter.granted) return handOff(key);
+      const entry = entries.get(key);
+      if (entry === undefined) return;
+      for (const lane of [entry.waiting, entry.background]) {
+        const index = lane.indexOf(waiter);
+        if (index >= 0) lane.splice(index, 1);
+      }
+    });
+
+  const withLane =
+    (background: boolean) =>
+    <A, E, R>(key: Key, effect: Effect.Effect<A, E, R>) =>
+      Effect.uninterruptibleMask((restore) =>
+        Effect.suspend(() => {
+          const waiter = enqueue(key, background);
+          const acquired =
+            waiter === undefined
+              ? Effect.void
+              : restore(Deferred.await(waiter.grant)).pipe(
+                  Effect.onInterrupt(() => abandon(key, waiter)),
+                );
+          return Effect.andThen(
+            acquired,
+            restore(effect).pipe(Effect.ensuring(Effect.sync(() => handOff(key)))),
+          );
+        }),
+      );
+
+  return {
+    withLock: withLane(false),
+    withBackgroundLock: withLane(true),
+    activeKeys: Effect.sync(() => Array.from(entries.keys())),
+  } satisfies PriorityKeyedLock<Key>;
 });
 
 export interface KeyedRunner<Key> {

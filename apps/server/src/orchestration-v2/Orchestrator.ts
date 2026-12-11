@@ -18823,7 +18823,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       childThreadId,
       options.syncRunId === undefined ? undefined : { syncRunId: options.syncRunId },
     );
-    yield* threadDispatch.withLock(
+    yield* threadDispatch.withBackgroundLock(
       parentThreadId,
       // A failed attempt may have committed the result before offering its wake.
       options.retry
@@ -19299,7 +19299,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         !(yield* projectionStore.hasPendingDelegatedCompletion(threadId))
       )
         return;
-      yield* threadDispatch.withLock(
+      yield* threadDispatch.withBackgroundLock(
         parentThreadId,
         offerChildTaskDeliveries(parentThreadId, threadId).pipe(
           Effect.andThen(
