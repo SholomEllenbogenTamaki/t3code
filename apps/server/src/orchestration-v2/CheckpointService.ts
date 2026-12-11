@@ -17,6 +17,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Base64Url from "effect/encoding/Base64Url";
@@ -477,6 +478,10 @@ export const layer: Layer.Layer<
       repositoryStates.set(scopeId, { ...state, seenAt });
     });
 
+    // Per folder and exclusions: the snapshot still waiting on the folder's lock, and the ref it
+    // lands in, or null when it did not take a fresh one.
+    const pendingBaselines = new Map<string, Deferred.Deferred<CheckpointRef | null>>();
+
     const skipBaselineAfterRepeatedTimeouts = Effect.fnUntraced(function* (input: {
       readonly scope: OrchestrationV2CheckpointScope;
       readonly ordinalWithinScope: number;
@@ -495,10 +500,15 @@ export const layer: Layer.Layer<
       readonly ordinalWithinScope: number;
       readonly sourceOrdinalWithinScope?: number | undefined;
       readonly excludePaths: ReadonlyArray<string> | undefined;
+      /** Runs once this holds the folder's lock, before anything reads the folder. */
+      readonly onLocked?: Effect.Effect<void>;
+      /** Runs after a fresh snapshot of the folder landed in this scope's ref. */
+      readonly onCaptured?: (checkpointRef: CheckpointRef) => Effect.Effect<void>;
     }) =>
       withWorkspaceLock(
         input.scope.cwd,
         Effect.gen(function* () {
+          if (input.onLocked !== undefined) yield* input.onLocked;
           if (!(yield* checkpointStore.isGitRepository(input.scope.cwd))) {
             return;
           }
@@ -541,6 +551,7 @@ export const layer: Layer.Layer<
             },
             true,
           ).pipe(
+            Effect.andThen(input.onCaptured?.(checkpointRef) ?? Effect.void),
             Effect.catchTags({
               VcsUnsupportedOperationError: () => Effect.void,
             }),
@@ -562,13 +573,45 @@ export const layer: Layer.Layer<
     const captureScopeBaseline = Effect.fnUntraced(function* (
       input: Parameters<typeof captureScopeBaselineLocked>[0],
     ) {
-      if (
-        input.sourceOrdinalWithinScope === undefined &&
-        (yield* skipBaselineAfterRepeatedTimeouts(input))
-      ) {
-        return;
+      if (input.sourceOrdinalWithinScope !== undefined) {
+        return yield* captureScopeBaselineLocked(input);
       }
-      return yield* captureScopeBaselineLocked(input);
+      if (yield* skipBaselineAfterRepeatedTimeouts(input)) return;
+      // A snapshot that starts after a request arrived holds the folder as that request's turn
+      // finds it, so threads starting in one folder at once share it instead of queueing for
+      // their own. Each still gets its own ref, so diffs and rewinds are unchanged.
+      const key = `${input.scope.cwd}\0${(input.excludePaths ?? []).join("\0")}`;
+      const pending = pendingBaselines.get(key);
+      if (pending !== undefined) {
+        const sharedRef = yield* Deferred.await(pending);
+        const copied =
+          sharedRef !== null &&
+          (yield* checkpointStore
+            .copyCheckpointRef({
+              cwd: input.scope.cwd,
+              fromCheckpointRef: sharedRef,
+              toCheckpointRef: yield* checkpointRefFor({
+                scopeId: input.scope.id,
+                ordinalWithinScope: input.ordinalWithinScope,
+              }),
+            })
+            .pipe(
+              Effect.timeout(BASELINE_CAPTURE_BUDGET),
+              Effect.orElseSucceed(() => false),
+            ));
+        if (copied) return;
+        return yield* captureScopeBaselineLocked(input);
+      }
+      const shared = yield* Deferred.make<CheckpointRef | null>();
+      pendingBaselines.set(key, shared);
+      const close = Effect.sync(() => {
+        if (pendingBaselines.get(key) === shared) pendingBaselines.delete(key);
+      });
+      return yield* captureScopeBaselineLocked({
+        ...input,
+        onLocked: close,
+        onCaptured: (checkpointRef) => Deferred.succeed(shared, checkpointRef),
+      }).pipe(Effect.onExit(() => close.pipe(Effect.andThen(Deferred.succeed(shared, null)))));
     });
 
     // A clean repository is only noted, which costs one status. One with uncommitted work is
