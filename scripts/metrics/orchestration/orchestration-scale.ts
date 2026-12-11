@@ -716,6 +716,19 @@ const makeControl = (
           new MetricsError({ message: `${name}: ${encodeJson(result.value).slice(0, 400)}` }),
       ),
     );
+  /** Failed stops by kind, so a log line can tell a stop race from a broken stop. */
+  const failureTally = (failures: ReadonlyArray<unknown>) => {
+    const tally: Record<string, number> = {};
+    for (const failure of failures) {
+      const encoded = encodeJson(failure);
+      const code = /task_[a-z_]+|thread_[a-z_]+|[a-z]+_not_[a-z_]+/.exec(encoded)?.[0] ?? "other";
+      const kind = encoded.includes("no interruptible child run")
+        ? `${code}: no interruptible child run`
+        : code;
+      tally[kind] = (tally[kind] ?? 0) + 1;
+    }
+    return encodeJson(tally);
+  };
   /** Failed stops in one bulk call: its `failed` rows plus any id it did not match; prints the first. */
   const bulkFailures = (
     result: { readonly isError: boolean; readonly value: unknown },
@@ -729,7 +742,7 @@ const makeControl = (
     return count === 0
       ? Effect.succeed(0)
       : Console.error(
-          `  bulk task_cancel: ${count} failed, e.g. ${encodeJson(result.isError ? result.value : failed[0]).slice(0, 700)}`,
+          `  bulk task_cancel: ${count} failed ${failureTally(result.isError ? [result.value] : failed)}, e.g. ${encodeJson(result.isError ? result.value : failed[0]).slice(0, 700)}`,
         ).pipe(Effect.as(count));
   };
   return {
@@ -818,9 +831,18 @@ const makeControl = (
         (taskId) =>
           agent
             .call(CONTROL_TOOLS.cancel, { taskId, reason: "orchestration-scale stop" })
-            .pipe(Effect.map((result) => (result.isError ? 1 : 0))),
+            .pipe(Effect.map((result) => (result.isError ? [result.value] : []))),
         { concurrency },
-      ).pipe(Effect.map((errors) => errors.reduce<number>((sum, value) => sum + value, 0)));
+      ).pipe(
+        Effect.flatMap((results) => {
+          const failures = results.flat();
+          return failures.length === 0
+            ? Effect.succeed(0)
+            : Console.error(
+                `  task_cancel loop: ${failures.length} failed ${failureTally(failures)}, e.g. ${encodeJson(failures[0]).slice(0, 700)}`,
+              ).pipe(Effect.as(failures.length));
+        }),
+      );
     },
     threadList: agent.call(CONTROL_TOOLS.threadList, { limit: 50 }),
     threadRead: (threadId: string) => agent.call(CONTROL_TOOLS.threadRead, { threadId, limit: 20 }),
