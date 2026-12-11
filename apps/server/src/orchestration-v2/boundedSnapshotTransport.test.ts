@@ -50,6 +50,8 @@ import { subscribeOrchestrationV2Thread } from "../ws.ts";
 import * as OrchestrationHttp from "./http.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 
 const decodeBounded = Schema.decodeUnknownSync(
@@ -74,25 +76,27 @@ const parentRun = RunId.make("run:compact-transport:parent");
 const longRun = RunId.make("run:compact-transport:long");
 const bodiesRun = RunId.make("run:compact-transport:bodies");
 
+const layerDatabase = SqlitePersistence.layerMemory;
+const layerCore = ProviderReplayHarness.layerWithRegistry(
+  { name: "compact-transport" },
+  ProviderAdapterRegistry.layerFromAdapters([]),
+  { databaseLayer: layerDatabase, runEffectWorker: false },
+);
 const store = Layer.mergeAll(
+  layerCore,
   ProjectionStore.layer.pipe(
     Layer.provide(NodeCrypto.layerDigest),
-    Layer.provideMerge(SqlitePersistence.layerMemory),
+    Layer.provideMerge(layerDatabase),
   ),
-  SqlitePersistence.layerMemory,
+  layerDatabase,
 );
-const management = Layer.unwrap(
+const management = Layer.effect(
+  ThreadManagementService.ThreadManagementService,
   Effect.gen(function* () {
-    const projections = yield* ProjectionStore.ProjectionStoreV2;
-    return Layer.mock(ThreadManagementService.ThreadManagementService)({
+    const real = yield* ThreadManagementService.ThreadManagementService;
+    return ThreadManagementService.ThreadManagementService.of({
+      ...real,
       ensureLegacyTranscript: () => Effect.void,
-      getThreadSnapshot: (id) => projections.getThreadSnapshot(id).pipe(Effect.orDie),
-      getThreadSnapshotWindow: (id, options) =>
-        projections.getThreadSnapshotWindow(id, options).pipe(Effect.orDie),
-      getThreadHistoryPage: (id, cursor, throughEntryId, conversationOnly) =>
-        projections
-          .getThreadHistoryPage(id, cursor, throughEntryId, conversationOnly)
-          .pipe(Effect.orDie),
       streamStoredEventsFrom: (input) =>
         input?.threadId === BODIES ? Stream.fromIterable(bodiesLiveTail()) : Stream.empty,
     });
@@ -401,9 +405,9 @@ const TestLayer = Layer.mergeAll(
     getEnvironmentId: Effect.succeed(EnvironmentId.make("compact-transport")),
   }),
   Layer.effectDiscard(seed),
-  Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({}),
-  Layer.mock(ProjectStore.ProjectStoreV2)({}),
-  Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({}),
+  OrchestrationEventStore.layer,
+  ProjectStore.layer,
+  ProjectEnrichmentService.layerTestWith(),
 ).pipe(Layer.provideMerge(store));
 
 const withHttp = <A>(use: (get: (path: string) => Promise<Response>) => Promise<A>) =>

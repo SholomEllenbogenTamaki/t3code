@@ -367,3 +367,32 @@ export const make = Effect.fn("ProjectEnrichmentService.make")(function* (
 });
 
 export const layer = Layer.effect(ProjectEnrichmentService, make());
+
+export const layerTestWith = (overrides: Partial<ProjectEnrichmentService["Service"]> = {}) =>
+  Layer.effect(
+    ProjectEnrichmentService,
+    Effect.gen(function* () {
+      const changes = yield* PubSub.unbounded<ProjectEnrichmentChange>();
+      const empty: ProjectEnrichment = {
+        repositoryIdentity: null,
+        faviconPath: null,
+        repositoryIdentityResolved: false,
+      };
+      return ProjectEnrichmentService.of({
+        peek: Effect.fn("ProjectEnrichmentService.peek")(() => Effect.succeed(empty)),
+        request: Effect.fn("ProjectEnrichmentService.request")(() => Effect.void),
+        getAvailable: Effect.fn("ProjectEnrichmentService.getAvailable")(() =>
+          Effect.succeed(empty),
+        ),
+        readRepositoryIdentity: Effect.fn("ProjectEnrichmentService.readRepositoryIdentity")(() =>
+          Effect.succeed(null),
+        ),
+        invalidate: Effect.fn("ProjectEnrichmentService.invalidate")(() => Effect.void),
+        refreshRepositoryIdentity: Effect.fn("ProjectEnrichmentService.refreshRepositoryIdentity")(
+          () => Effect.void,
+        ),
+        subscribeChanges: PubSub.subscribe(changes),
+        ...overrides,
+      });
+    }),
+  );

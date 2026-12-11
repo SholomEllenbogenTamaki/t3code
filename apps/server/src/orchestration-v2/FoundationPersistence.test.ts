@@ -1,4 +1,3 @@
-import type * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
@@ -51,7 +50,6 @@ import * as Tracer from "effect/Tracer";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 
-import { vi } from "vite-plus/test";
 import * as ServerSettings from "../serverSettings.ts";
 import { LIVE_STREAM_MAX_ITEMS, LiveStreamBufferError } from "./LiveStreamBudget.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -69,29 +67,6 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
-
-const workerStatements = vi.hoisted(
-  (): Array<{ readonly readOnly: boolean; readonly sql: string }> => [],
-);
-
-vi.mock("node:worker_threads", async (importOriginal) => {
-  const actual = await importOriginal<typeof NodeWorkerThreads>();
-  class RecordedWorker extends actual.Worker {
-    readonly #readOnly: boolean;
-    constructor(...args: ConstructorParameters<typeof actual.Worker>) {
-      super(...args);
-      this.#readOnly = args[1]?.workerData?.readOnly === true;
-    }
-    override postMessage(...args: Parameters<NodeWorkerThreads.Worker["postMessage"]>) {
-      const [message] = args;
-      if (typeof message === "object" && message !== null && typeof message.sql === "string") {
-        workerStatements.push({ readOnly: this.#readOnly, sql: message.sql });
-      }
-      return super.postMessage(...args);
-    }
-  }
-  return { ...actual, Worker: RecordedWorker };
-});
 
 const isLiveStreamBufferError = Schema.is(LiveStreamBufferError);
 const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
@@ -788,9 +763,21 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       assert.lengthOf(yield* other, 1);
       assert.equal(replay[0]!.event.type, "turn-item.updated");
       assert.isBelow(Buffer.byteLength(yield* encodeJson(replay)), 4_000);
-      const stringify = yield* Effect.acquireRelease(
-        Effect.sync(() => vi.spyOn(JSON, "stringify")),
-        (spy) => Effect.sync(() => spy.mockRestore()),
+      const stringifyValues: Array<unknown> = [];
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const original = JSON.stringify;
+          const wrapped = ((...args: Parameters<typeof JSON.stringify>) => {
+            stringifyValues.push(args[0]);
+            return original(...args);
+          }) as typeof JSON.stringify;
+          JSON.stringify = wrapped;
+          return original;
+        }),
+        (original) =>
+          Effect.sync(() => {
+            JSON.stringify = original;
+          }),
       );
       const [completed] = yield* sink.write({
         events: [
@@ -812,7 +799,7 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
       // Both subscribers get one shared projection, so the live budget sizes it once.
       assert.strictEqual(otherLive[0], live[0]);
       assert.lengthOf(
-        stringify.mock.calls.filter(([value]) => value === live[0] || value === otherLive[0]),
+        stringifyValues.filter((value) => value === live[0] || value === otherLive[0]),
         1,
       );
       assert.isBelow(Buffer.byteLength(yield* encodeJson(live)), 4_000);
@@ -2183,18 +2170,25 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
         lastError: null,
       };
       const executionCount = yield* Ref.make(0);
-      const layerOutbox = Layer.mock(EffectOutbox.EffectOutboxV2)({
-        claimNext: () => Effect.succeedSome(claimedEffect),
-        get: () =>
-          Effect.succeedSome({
-            ...claimedEffect,
-            status: "cancelled" as const,
-            leaseOwner: null,
-            completedAt: now,
-          }),
-        clearCancellation: () => Effect.void,
-        awaitCancellation: () => Effect.never,
-      });
+      const layerOutbox = Layer.effect(
+        EffectOutbox.EffectOutboxV2,
+        Effect.gen(function* () {
+          const real = yield* EffectOutbox.EffectOutboxV2;
+          return EffectOutbox.EffectOutboxV2.of({
+            ...real,
+            claimNext: () => Effect.succeedSome(claimedEffect),
+            get: () =>
+              Effect.succeedSome({
+                ...claimedEffect,
+                status: "cancelled" as const,
+                leaseOwner: null,
+                completedAt: now,
+              }),
+            clearCancellation: () => Effect.void,
+            awaitCancellation: () => Effect.never,
+          });
+        }),
+      ).pipe(Layer.provide(layerEffectOutboxProvided));
       const layerExecutor = Layer.succeed(
         EffectWorker.OrchestrationEffectExecutorV2,
         EffectWorker.OrchestrationEffectExecutorV2.of({
@@ -2855,15 +2849,38 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           runtimeRequests: [],
           turnItems: [],
         } as unknown as OrchestrationV2ThreadProjection;
+        const layerRecoveryProjections = Layer.effect(
+          ProjectionStore.ProjectionStoreV2,
+          Effect.gen(function* () {
+            const real = yield* ProjectionStore.ProjectionStoreV2;
+            return ProjectionStore.ProjectionStoreV2.of({
+              ...real,
+              getRecoveryThreadIds: () => Effect.succeed([threadId]),
+              getRuntimeRecoveryProjection: () => Effect.succeed(projection),
+            });
+          }),
+        ).pipe(Layer.provide(layerProjectionStoreProvided));
+        const layerRecoveryWorker = EffectWorker.layerWithOptions({
+          workerId: "recovery-prepare-worker",
+        }).pipe(
+          Layer.provide(
+            Layer.merge(
+              layerEffectOutboxProvided,
+              Layer.succeed(
+                EffectWorker.OrchestrationEffectExecutorV2,
+                EffectWorker.OrchestrationEffectExecutorV2.of({
+                  execute: () => Effect.void,
+                }),
+              ),
+            ),
+          ),
+        );
         const recovery = yield* ProviderRuntimeRecovery.make.pipe(
           Effect.provide(
             Layer.mergeAll(
               ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
-              Layer.mock(ProjectionStore.ProjectionStoreV2)({
-                getRecoveryThreadIds: () => Effect.succeed([threadId]),
-                getRuntimeRecoveryProjection: () => Effect.succeed(projection),
-              }),
-              Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
+              layerRecoveryProjections,
+              layerRecoveryWorker,
             ),
           ),
         );
