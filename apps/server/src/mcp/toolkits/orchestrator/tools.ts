@@ -139,7 +139,7 @@ const TaskCancelTool = Tool.make("task_cancel", {
 
 const DelegateTasksTool = Tool.make("delegate_tasks", {
   description:
-    "Start many child agents in one call, up to 50. Each is its own async task, as with `delegate_task`. For one task, use `delegate_task`. Returns `taskId`s by index, and failures.",
+    "Start 10 to 50 child agents in one call, each its own async task as with `delegate_task`. Fewer than 10: one `delegate_task` each. Returns `taskId`s by index, and failures.",
   parameters: OrchestratorMcpDelegateTasksInput,
   success: OrchestratorMcpDelegateTasksResult,
   failure: OrchestratorMcpFailure,
