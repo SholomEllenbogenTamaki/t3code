@@ -221,3 +221,48 @@ export const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(CheckpointStore, make);
+
+export const layerTestWith = (
+  overrides: Partial<CheckpointStore["Service"]> = {},
+): Layer.Layer<CheckpointStore> => {
+  const unsupported = (op: string) => Effect.die(`CheckpointStore.layerTestWith: ${op}`);
+  return Layer.succeed(
+    CheckpointStore,
+    CheckpointStore.of({
+      isGitRepository: Effect.fn("CheckpointStore.isGitRepository")(() =>
+        unsupported("isGitRepository"),
+      ),
+      captureCheckpoint: Effect.fn("CheckpointStore.captureCheckpoint")(() =>
+        unsupported("captureCheckpoint"),
+      ),
+      resolveCleanHead: Effect.fn("CheckpointStore.resolveCleanHead")(() =>
+        unsupported("resolveCleanHead"),
+      ),
+      captureHeadCheckpoint: Effect.fn("CheckpointStore.captureHeadCheckpoint")(() =>
+        unsupported("captureHeadCheckpoint"),
+      ),
+      hasCheckpointRef: Effect.fn("CheckpointStore.hasCheckpointRef")(() =>
+        unsupported("hasCheckpointRef"),
+      ),
+      copyCheckpointRef: Effect.fn("CheckpointStore.copyCheckpointRef")(() =>
+        unsupported("copyCheckpointRef"),
+      ),
+      copyCheckpointRefIfUnchanged: Effect.fn("CheckpointStore.copyCheckpointRefIfUnchanged")(() =>
+        unsupported("copyCheckpointRefIfUnchanged"),
+      ),
+      restoreCheckpoint: Effect.fn("CheckpointStore.restoreCheckpoint")(() =>
+        unsupported("restoreCheckpoint"),
+      ),
+      diffCheckpoints: Effect.fn("CheckpointStore.diffCheckpoints")(() =>
+        unsupported("diffCheckpoints"),
+      ),
+      listAuthoredPaths: Effect.fn("CheckpointStore.listAuthoredPaths")(() =>
+        unsupported("listAuthoredPaths"),
+      ),
+      deleteCheckpointRefs: Effect.fn("CheckpointStore.deleteCheckpointRefs")(() =>
+        unsupported("deleteCheckpointRefs"),
+      ),
+      ...overrides,
+    }),
+  );
+};

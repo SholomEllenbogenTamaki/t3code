@@ -4,6 +4,7 @@ import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as SqlClient from "effect/sql/SqlClient";
 import {
   CheckpointId,
   EventId,
@@ -20,7 +21,8 @@ import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { checkpointRefForScopeOrdinal } from "./CheckpointService.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import * as ThreadManagement from "./ThreadManagementService.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 const layerProjection = Layer.mergeAll(
   ProjectionStore.layer.pipe(
@@ -217,13 +219,20 @@ it.effect("resolves the thread baseline after a second root run replaces scope o
     assert.equal(context.checkpointScopes.length, 1);
     assert.equal(context.checkpointScopes[0]?.runId, secondRunId);
 
+    const sql = yield* SqlClient.SqlClient;
+    const layerRuntime = ProviderReplayHarness.layerWithRegistry(
+      { name: "checkpoint-scope-ownership" },
+      ProviderAdapterRegistry.layerFromAdapters([]),
+      {
+        databaseLayer: Layer.succeed(SqlClient.SqlClient, sql),
+        runEffectWorker: false,
+      },
+    );
     const layerQuery = CheckpointDiffQuery.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
-          Layer.mock(ThreadManagement.ThreadManagementService)({
-            getCheckpointContext: () => Effect.succeed(context),
-          }),
-          Layer.mock(CheckpointStore.CheckpointStore)({
+          layerRuntime,
+          CheckpointStore.layerTestWith({
             listAuthoredPaths: () => Effect.succeed(null),
             diffCheckpoints: (input) => {
               assert.equal(input.cwd, "/prepared-repo");

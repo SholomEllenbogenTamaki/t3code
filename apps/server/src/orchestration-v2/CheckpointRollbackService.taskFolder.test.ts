@@ -21,7 +21,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -38,15 +40,18 @@ import {
   type TaskFoldersTestState,
 } from "../workspace/TaskFolders.testkit.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as CheckpointCaptureService from "./CheckpointCaptureService.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as EventSink from "./EventSink.ts";
+import * as EventStore from "./EventStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProjectStore from "./ProjectStore.ts";
-import * as ProviderSessionManager from "./ProviderSessionManager.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 
 const threadId = ThreadId.make("thread:task-folder-rewind");
@@ -94,62 +99,130 @@ const layerFor = (state: State, options: Options) => {
     Layer.provideMerge(layerNode),
   );
   const layerTaskFolders = layerTaskFoldersWithGit(state).pipe(Layer.provide(layerGit));
+  const layerSqlite = SqlitePersistence.layerMemory;
   const layerProjections = ProjectionStore.layer.pipe(
     Layer.provide(NodeCrypto.layer),
-    Layer.provideMerge(SqlitePersistence.layerMemory),
+    Layer.provideMerge(layerSqlite),
   );
-  const layerProjects = Layer.mock(ProjectStore.ProjectStoreV2)({
-    get: () => Effect.succeedNone,
-  });
+  const layerProjects = ProjectStore.layer.pipe(Layer.provide(layerSqlite));
+  const layerVcsDriverRegistry = VcsDriverRegistry.layer.pipe(
+    Layer.provide(VcsProcess.layer.pipe(Layer.provide(layerNode))),
+    Layer.provide(layerConfig),
+    Layer.provide(layerNode),
+  );
   const layerCheckpointStore = CheckpointStore.layer.pipe(
-    Layer.provide(
-      VcsDriverRegistry.layer.pipe(Layer.provide(VcsProcess.layer.pipe(Layer.provide(layerNode)))),
-    ),
+    Layer.provide(layerVcsDriverRegistry),
+    Layer.provide(layerNode),
+  );
+  const layerWorkspaceFolders = WorkspaceFolders.layer.pipe(
+    Layer.provide(Layer.mergeAll(layerProjects, layerTaskFolders, layerGit)),
     Layer.provide(layerNode),
   );
   const layerCheckpoints = CheckpointService.layer.pipe(
     Layer.provide(
-      Layer.mergeAll(
-        IdAllocator.layer,
-        layerNode,
-        layerCheckpointStore,
-        WorkspaceFolders.layer.pipe(
-          Layer.provide(Layer.mergeAll(layerProjects, layerTaskFolders, layerGit)),
-        ),
-      ),
+      Layer.mergeAll(IdAllocator.layer, layerNode, layerCheckpointStore, layerWorkspaceFolders),
     ),
   );
   const { committed } = state;
   const layerEventSink = Layer.effect(
     EventSink.EventSinkV2,
     Effect.gen(function* () {
-      const store = yield* ProjectionStore.ProjectionStoreV2;
-      const record = (events: ReadonlyArray<OrchestrationV2DomainEvent>) =>
-        Effect.forEach(events, (event) => store.apply(event), { discard: true }).pipe(
-          Effect.andThen(Effect.sync(() => committed.splice(0, committed.length, ...events))),
-          Effect.orDie,
-        );
-      type Written = { readonly events: ReadonlyArray<OrchestrationV2DomainEvent> };
-      return {
-        commitCommand: (input: Written) =>
-          record(input.events).pipe(Effect.as({ committed: true })),
-        write: (input: Written) => record(input.events).pipe(Effect.as([])),
-      } as never;
-    }),
-  ).pipe(Layer.provide(layerProjections));
-  const layerWorkflow = Layer.unwrap(
-    Effect.gen(function* () {
-      const git = yield* GitVcsDriver.GitVcsDriver;
-      return Layer.mock(GitWorkflow.GitWorkflowService)({
-        createWorktree: git.createWorktree,
-        pruneWorktrees: git.pruneWorktrees,
+      const real = yield* EventSink.EventSinkV2;
+      return EventSink.EventSinkV2.of({
+        ...real,
+        commitCommand: (input) =>
+          real
+            .commitCommand(input)
+            .pipe(
+              Effect.tap(() =>
+                Effect.sync(() => committed.splice(0, committed.length, ...input.events)),
+              ),
+            ),
+        write: (input) =>
+          real
+            .write(input)
+            .pipe(
+              Effect.tap(() =>
+                Effect.sync(() => committed.splice(0, committed.length, ...input.events)),
+              ),
+            ),
       });
     }),
-  ).pipe(Layer.provide(layerGit));
+  ).pipe(
+    Layer.provide(EventSink.layer),
+    Layer.provide(EventStore.layer),
+    Layer.provide(layerProjections),
+    Layer.provide(layerSqlite),
+  );
+  const layerWorkflow = GitWorkflow.layerGitOnly.pipe(
+    Layer.provide(layerGit),
+    Layer.provide(layerVcsDriverRegistry),
+    Layer.provide(layerNode),
+  );
+  const rollbackAdapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+    instanceId: providerInstanceId,
+    driver,
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+    openSession: (openInput) =>
+      Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        return {
+          instanceId: providerInstanceId,
+          driver,
+          providerSessionId: openInput.providerSessionId,
+          providerSession: {
+            id: openInput.providerSessionId,
+            driver,
+            providerInstanceId,
+            status: "ready",
+            cwd: openInput.runtimePolicy.cwd ?? process.cwd(),
+            model: openInput.modelSelection.model,
+            capabilities: CodexProviderCapabilitiesV2,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+          events: Stream.never,
+          ensureThread: () => Effect.die("unused ensureThread"),
+          resumeThread: () => Effect.die("unused resumeThread"),
+          startTurn: () => Effect.die("unused startTurn"),
+          interruptTurn: () => Effect.void,
+          steerTurn: () => Effect.void,
+          respondToRuntimeRequest: () => Effect.void,
+          readThreadSnapshot: () => Effect.die("unused readThreadSnapshot"),
+          rollbackThread: (input) =>
+            Effect.succeed({
+              providerThread: input.providerThread,
+              turns: [],
+              messages: [],
+              runtimeRequests: [],
+            }),
+          forkThread: () => Effect.die("unused forkThread"),
+        };
+      }),
+  };
+  const layerSessionRuntime = ProviderReplayHarness.layerWithRegistry(
+    { name: "task-folder-rewind-sessions" },
+    ProviderAdapterRegistry.layerFromAdapters([rollbackAdapter]),
+    {
+      databaseLayer: layerSqlite,
+      runEffectWorker: false,
+    },
+  );
+  const layerRuntimePolicy = Layer.succeed(RuntimePolicy.RuntimePolicyV2, {
+    resolve: (input) =>
+      Effect.succeed({
+        runtimeMode: input.thread.runtimeMode,
+        interactionMode: input.thread.interactionMode,
+        cwd: input.thread.worktreePath ?? state.workspaceRoot,
+      }),
+  });
   return Layer.mergeAll(
     layerGit,
     layerTaskFolders,
     layerProjections,
+    layerProjects,
     layerCheckpoints,
     IdAllocator.layer,
     CheckpointCaptureService.layer.pipe(
@@ -163,9 +236,10 @@ const layerFor = (state: State, options: Options) => {
         ),
       ),
     ),
-    CheckpointRollbackService.layer.pipe(
+    Layer.fresh(CheckpointRollbackService.layer).pipe(
       Layer.provide(
         Layer.mergeAll(
+          layerSessionRuntime,
           layerCheckpoints,
           layerEventSink,
           layerWorkflow,
@@ -177,15 +251,7 @@ const layerFor = (state: State, options: Options) => {
           layerNode,
           ServerSettings.layerTest(),
           ThreadCommandExecutor.layer,
-          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-            checkCompatible: () => Effect.void,
-            open: () =>
-              Effect.succeed({
-                rollbackThread: (input: { readonly providerThread: unknown }) =>
-                  Effect.succeed({ providerThread: input.providerThread }),
-              } as never),
-          }),
-          Layer.mock(RuntimePolicy.RuntimePolicyV2)({ resolve: () => Effect.succeed({} as never) }),
+          layerRuntimePolicy,
         ),
       ),
     ),
@@ -201,6 +267,7 @@ const taskFolderThread = Effect.fn(function* (state: State, options: Options) {
   const path = yield* Path.Path;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const store = yield* ProjectionStore.ProjectionStoreV2;
+  const projects = yield* ProjectStore.ProjectStoreV2;
   const taskFolders = yield* TaskFolders.TaskFolders;
   const checkpoints = yield* CheckpointService.CheckpointServiceV2;
   const capture = yield* CheckpointCaptureService.CheckpointCaptureServiceV2;
@@ -240,6 +307,28 @@ const taskFolderThread = Effect.fn(function* (state: State, options: Options) {
     { path: path.join(shop, "api"), name: "api" },
     { path: path.join(tmp, "web"), name: "web" },
   ];
+  yield* projects.apply({
+    sequence: 1,
+    eventId: EventId.make("event:rewind:project-created"),
+    aggregateKind: "project",
+    aggregateId: projectId,
+    occurredAt: DateTime.formatIso(now),
+    commandId: null,
+    causationEventId: null,
+    correlationId: null,
+    metadata: {},
+    type: "project.created",
+    payload: {
+      projectId,
+      title: "Shop",
+      workspaceRoot: shop,
+      defaultModelSelection: null,
+      scripts: [],
+      trackedFolders: state.trackedFolders,
+      createdAt: DateTime.formatIso(now),
+      updatedAt: DateTime.formatIso(now),
+    },
+  });
   const plan = yield* taskFolders.plan({ projectId });
   // On the live clock a new worktree swaps in a refreshed index a second later, briefly holding
   // index.lock; a rewind landing then fails. The test clock keeps that refresh in the foreground.

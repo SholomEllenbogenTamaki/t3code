@@ -29,13 +29,7 @@ import * as CheckpointService from "./CheckpointService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 
-const layerNoTrackedFolders = Layer.merge(
-  NodeServices.layer,
-  Layer.mock(WorkspaceFolders.WorkspaceFolders)({
-    forThread: () => Effect.succeed({ folders: [], extraRoots: [] }),
-    submodules: () => Effect.succeed([]),
-  }),
-);
+const layerNoTrackedFolders = Layer.merge(NodeServices.layer, WorkspaceFolders.layerEmpty);
 
 it.effect(
   "skips unsupported baseline and turn checkpoints without swallowing capture failures",
@@ -72,7 +66,7 @@ it.effect(
             Layer.mergeAll(
               IdAllocator.layer,
               layerNoTrackedFolders,
-              Layer.mock(CheckpointStore.CheckpointStore)({
+              CheckpointStore.layerTestWith({
                 isGitRepository: () => Effect.succeed(true),
                 hasCheckpointRef: () => Effect.succeed(false),
                 captureCheckpoint: () => Effect.fail(captureError),
@@ -142,7 +136,7 @@ it.effect(
           Layer.mergeAll(
             IdAllocator.layer,
             layerNoTrackedFolders,
-            Layer.mock(CheckpointStore.CheckpointStore)({
+            CheckpointStore.layerTestWith({
               isGitRepository: () => Effect.succeed(true),
               hasCheckpointRef: ({ checkpointRef }) =>
                 Ref.get(refs).pipe(Effect.map((current) => current.has(checkpointRef))),
@@ -228,7 +222,7 @@ it.effect.each([
         Layer.mergeAll(
           IdAllocator.layer,
           layerNoTrackedFolders,
-          Layer.mock(CheckpointStore.CheckpointStore)({
+          CheckpointStore.layerTestWith({
             isGitRepository: () => Effect.succeed(true),
             hasCheckpointRef: () => Effect.succeed(false),
             copyCheckpointRef: () =>
@@ -288,7 +282,7 @@ it.effect(
           Layer.mergeAll(
             IdAllocator.layer,
             NodeServices.layer,
-            Layer.mock(WorkspaceFolders.WorkspaceFolders)({
+            WorkspaceFolders.layerTestWith({
               forThread: () =>
                 Effect.succeed({
                   folders: [
@@ -305,7 +299,7 @@ it.effect(
                 }),
               submodules: () => Effect.succeed([]),
             }),
-            Layer.mock(CheckpointStore.CheckpointStore)({
+            CheckpointStore.layerTestWith({
               isGitRepository: (cwd) => record(`probe ${cwd}`).pipe(Effect.as(cwd !== "/wrapper")),
               resolveCleanHead: (cwd) =>
                 Effect.gen(function* () {
@@ -456,7 +450,7 @@ it.effect("copies the baseline of a repository whose uncommitted work a turn lef
         Layer.mergeAll(
           IdAllocator.layer,
           layerNoTrackedFolders,
-          Layer.mock(CheckpointStore.CheckpointStore)({
+          CheckpointStore.layerTestWith({
             isGitRepository: () => Effect.succeed(true),
             resolveCleanHead: () => Effect.succeed(null),
             hasCheckpointRef: () => Effect.succeed(true),
@@ -551,7 +545,7 @@ it.effect(
               IdAllocator.layer,
               Layer.merge(
                 NodeServices.layer,
-                Layer.mock(WorkspaceFolders.WorkspaceFolders)({
+                WorkspaceFolders.layerTestWith({
                   forThread: () =>
                     Effect.succeed({
                       folders: [
@@ -567,7 +561,7 @@ it.effect(
                   submodules: () => Effect.succeed([]),
                 }),
               ),
-              Layer.mock(CheckpointStore.CheckpointStore)({
+              CheckpointStore.layerTestWith({
                 isGitRepository: (cwd) => Effect.succeed(cwd === "/repo/tracked"),
                 resolveCleanHead: () => Effect.succeed(null),
                 hasCheckpointRef: () => Effect.succeed(false),

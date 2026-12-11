@@ -674,3 +674,28 @@ const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(WorkspaceFolders, make);
+
+export const layerTestWith = (
+  overrides: Partial<WorkspaceFolders["Service"]> = {},
+): Layer.Layer<WorkspaceFolders> =>
+  Layer.succeed(
+    WorkspaceFolders,
+    WorkspaceFolders.of({
+      forThread: Effect.fn("WorkspaceFolders.forThread")(() =>
+        Effect.succeed({ folders: [], extraRoots: [] }),
+      ),
+      submodules: Effect.fn("WorkspaceFolders.submodules")(() => Effect.succeed([])),
+      list: Effect.fn("WorkspaceFolders.list")(() => Effect.succeed({ folders: [] })),
+      scan: Effect.fn("WorkspaceFolders.scan")((input: { readonly workspaceRoot: string }) =>
+        Effect.succeed({
+          workspaceRoot: input.workspaceRoot,
+          isGitRepository: false,
+          codeWorkspaceFile: null,
+          folders: [],
+        }),
+      ),
+      ...overrides,
+    }),
+  );
+
+export const layerEmpty: Layer.Layer<WorkspaceFolders> = layerTestWith();
