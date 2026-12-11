@@ -371,6 +371,11 @@ const startServer = Effect.fn("orchestrationScale.startServer")(function* (
     T3CODE_TELEMETRY_ENABLED: "false",
     OTEL_SDK_DISABLED: "true",
     ...(hostEnvironment.T3_BENCH_PARENT_TRACE === undefined ? {} : { T3_BENCH_PARENT_TRACE: "1" }),
+    // Below Info the trace keeps every fast sqlite span, which Info samples, so it counts every
+    // statement and transaction; the extra spans cost CPU, so its timings are not comparable.
+    ...(hostEnvironment.T3_BENCH_TRACE_ALL === undefined
+      ? {}
+      : { T3CODE_TRACE_MIN_LEVEL: "Debug" }),
     // Profiled runs keep every rotated trace file for the per-phase span summary.
     ...(keepTrace
       ? { T3CODE_TRACE_MAX_FILES: "100000", T3CODE_TRACE_MAX_BYTES: "4000000000" }
