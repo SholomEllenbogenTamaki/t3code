@@ -3852,13 +3852,28 @@ const make = Effect.gen(function* () {
       const owned = new Map(
         ownedDelegatedTasks(subagents, scope.thread.threadId).map((task) => [task.id, task]),
       );
-      const taskIds =
-        input.taskIds === undefined
-          ? [...owned.values()]
-              .filter((task) => !isTerminalSubagentStatus(task.status))
-              .map((task) => task.id)
-          : [...new Set(input.taskIds)];
       const key = yield* requestKey(input.clientRequestId);
+      const openTaskIds = [...owned.values()]
+        .filter((task) => !isTerminalSubagentStatus(task.status))
+        .map((task) => task.id);
+      // A retry of `all` stops the tasks the first call chose, not ones delegated since.
+      const taskIds =
+        input.taskIds !== undefined
+          ? [...new Set(input.taskIds)]
+          : input.clientRequestId === undefined
+            ? openTaskIds
+            : yield* threadManagement
+                .recordSelection({
+                  commandId: stableCommandId({
+                    scope,
+                    requestKey: key,
+                    operation: "task-cancel-all",
+                  }),
+                  threadId: scope.thread.threadId,
+                  ids: openTaskIds,
+                  candidates: [...owned.keys()],
+                })
+                .pipe(Effect.mapError(threadManagementFailure));
       const parentProjection = yield* loadThreadRecords(scope.thread.threadId, []);
       const itemInput = (taskId: NodeId) => ({
         taskId,

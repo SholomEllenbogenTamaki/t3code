@@ -4624,6 +4624,7 @@ describe("OrchestratorMcpService bulk task control", () => {
       const byChild = new Map(specs.map((spec) => [childOf(spec.name), taskOf(spec.name)]));
       const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
       const remoteStops = yield* Ref.make<ReadonlyArray<NodeId>>([]);
+      const selections = new Map<string, ReadonlySet<string>>();
       const row = (spec: TaskSpec, index: number) => ({
         id: taskOf(spec.name),
         threadId: parentThreadId,
@@ -4738,6 +4739,13 @@ describe("OrchestratorMcpService bulk task control", () => {
           listAppOwnedChildThreadIds: () => Effect.succeed([]),
           delegatedTaskResultPending: () => Effect.succeed(false),
           stopDelegatedTasks: () => Effect.void,
+          recordSelection: ({ commandId, ids, candidates }) =>
+            Effect.sync(() => {
+              const recorded = selections.get(commandId);
+              if (recorded !== undefined) return candidates.filter((id) => recorded.has(id));
+              selections.set(commandId, new Set(ids));
+              return ids;
+            }),
           cancelDelegatedTask: ({ command }) => stop(command),
           cancelDelegatedTasks: ({ tasks: cancels }) =>
             Effect.forEach(cancels, (cancel) =>
@@ -4799,7 +4807,12 @@ describe("OrchestratorMcpService bulk task control", () => {
           Effect.flatMap(body),
           Effect.provide(layerOrchestratorService.pipe(Layer.provide(layerDependencies))),
         );
-      return { scope, dispatched, stoppedThreads, remoteStops, run };
+      const delegate = (spec: TaskSpec) =>
+        Effect.sync(() => {
+          tasks.set(taskOf(spec.name), { ...spec });
+          byChild.set(childOf(spec.name), taskOf(spec.name));
+        });
+      return { scope, dispatched, stoppedThreads, remoteStops, run, delegate };
     });
 
   it.effect("lists tasks with counts, a status filter and pages, and acknowledges none", () =>
@@ -4965,6 +4978,28 @@ describe("OrchestratorMcpService bulk task control", () => {
         }),
       );
       assert.deepEqual(yield* stoppedThreads, [childOf("stop")]);
+    }),
+  );
+
+  it.effect("a retried stop-all leaves a task delegated after the first call running", () =>
+    Effect.gen(function* () {
+      const { scope, stoppedThreads, run, delegate } = yield* harness([
+        { name: "one", status: "running" },
+      ]);
+      const input = { all: true, clientRequestId: "stop-all-retry" } as const;
+      yield* run((service) =>
+        Effect.gen(function* () {
+          yield* service.cancelTasks(scope, input);
+          yield* delegate({ name: "later", status: "running" });
+          const retry = yield* service.cancelTasks(scope, input);
+          assert.equal(retry.matched, 1);
+          assert.deepEqual(
+            (yield* service.listTasks(scope, { status: "open" })).tasks.map(({ taskId }) => taskId),
+            [taskOf("later")],
+          );
+        }),
+      );
+      assert.notInclude(yield* stoppedThreads, childOf("later"));
     }),
   );
 

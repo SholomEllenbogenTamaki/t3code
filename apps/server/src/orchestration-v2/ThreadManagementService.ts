@@ -530,6 +530,16 @@ export interface ThreadManagementServiceShape {
   }) => Effect.Effect<boolean>;
   /** Receipt replays start no work; skip enablement checks with the same command id so settings cannot reject accepted retries. */
   readonly hasReceipt: (commandId: CommandId) => Effect.Effect<boolean>;
+  /**
+   * Records the ids a request chose under its command id, before it acts on them. A retry under
+   * the same id gets back the recorded ids among `candidates`, not `ids`.
+   */
+  readonly recordSelection: <Id extends string>(input: {
+    readonly commandId: CommandId;
+    readonly threadId: ThreadId;
+    readonly ids: ReadonlyArray<Id>;
+    readonly candidates: ReadonlyArray<Id>;
+  }) => Effect.Effect<ReadonlyArray<Id>, CommandReceiptStore.CommandReceiptStoreV2Error>;
   readonly waitForThread: (
     input: ThreadManagementWaitInput,
   ) => Effect.Effect<ThreadManagementWaitResult, ThreadManagementError>;
@@ -699,6 +709,35 @@ const make = Effect.gen(function* () {
       Effect.orElseSucceed(() => Option.none()),
       Effect.map(Option.isSome),
     );
+
+  const recordSelection: ThreadManagementServiceShape["recordSelection"] = Effect.fn(
+    "ThreadManagementService.recordSelection",
+  )(function* <Id extends string>(input: {
+    readonly commandId: CommandId;
+    readonly threadId: ThreadId;
+    readonly ids: ReadonlyArray<Id>;
+    readonly candidates: ReadonlyArray<Id>;
+  }) {
+    const marker = (id: string) => CommandId.make(`${input.commandId}:${id}`);
+    if (yield* hasReceipt(input.commandId)) {
+      return yield* Effect.filter(input.candidates, (id) => hasReceipt(marker(id)));
+    }
+    const acceptedAt = yield* DateTime.now;
+    const receipt = (commandId: CommandId) =>
+      receipts.insertIfAbsent({
+        commandId,
+        threadId: input.threadId,
+        commandType: "selection",
+        acceptedAt,
+        resultSequence: 0,
+        status: "accepted",
+        error: null,
+      });
+    // The batch's own receipt goes last, so it only exists once every pick is recorded.
+    yield* Effect.forEach(input.ids, (id) => receipt(marker(id)), { discard: true });
+    yield* receipt(input.commandId);
+    return input.ids;
+  });
 
   const ensureLegacyTranscript = Effect.fn(
     "orchestrationV2.threadManagement.ensureLegacyTranscript",
@@ -2227,6 +2266,7 @@ const make = Effect.gen(function* () {
     assertProviderInstanceEnabled,
     isProviderInstanceEnabledForProject,
     hasReceipt,
+    recordSelection,
     waitForThread,
     settleAfterRun,
     settleThread,
