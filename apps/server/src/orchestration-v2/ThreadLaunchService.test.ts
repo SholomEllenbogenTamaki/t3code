@@ -10,7 +10,7 @@ import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
 import { createPendingAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
-import { assert, it, vi } from "@effect/vitest";
+import { assert, it } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
   ChatAttachmentId,
@@ -19,6 +19,7 @@ import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  EventId,
   GitCommandError,
   MessageId,
   ProjectId,
@@ -162,6 +163,15 @@ interface HarnessOptions {
   readonly isGitRepository?: CheckpointStore.CheckpointStore["Service"]["isGitRepository"];
 }
 
+function recordCalls<A extends ReadonlyArray<unknown>, R>(fn: (...args: A) => R) {
+  const calls: Array<A> = [];
+  const wrapped = (...args: A): R => {
+    calls.push(args);
+    return fn(...args);
+  };
+  return Object.assign(wrapped, { mock: { calls } });
+}
+
 function makeHarness(options: HarnessOptions = {}) {
   const layerDatabase = options.databaseLayer ?? SqlitePersistence.layerMemory;
   const layerRegistry = ProviderAdapterRegistry.layerFromAdapters(options.adapters ?? [adapter]);
@@ -172,45 +182,43 @@ function makeHarness(options: HarnessOptions = {}) {
   );
   const layerServerSettings = ServerSettings.layerTest(options.serverSettings);
   const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase));
-  const layerThreadManagement = ThreadManagement.layer.pipe(
-    Layer.provide(layerOrchestrator),
-    Layer.provide(layerServerSettings),
-    Layer.provide(layerReceipts),
+  const layerThreadManagement = Layer.fresh(ThreadManagement.layer).pipe(
+    Layer.provide(Layer.mergeAll(layerOrchestrator, layerServerSettings, layerReceipts)),
   );
   const layerOutbox = EffectOutbox.layer.pipe(Layer.provide(layerDatabase));
-  const createWorktree = vi.fn(
+  const createWorktree = recordCalls(
     options.createWorktree ??
       ((input) =>
         Effect.succeed({
           worktree: { path: "/repo-worktrees/feature", refName: input.newRefName, headSha: "abc" },
         } as never)),
   );
-  const renameBranch = vi.fn(
+  const renameBranch = recordCalls(
     options.renameBranch ?? ((input) => Effect.succeed({ branch: input.newBranch })),
   );
-  const removeWorktree = vi.fn(
+  const removeWorktree = recordCalls(
     (_input: Parameters<GitWorkflow.GitWorkflowService["Service"]["removeWorktree"]>[0]) =>
       Effect.void,
   );
-  const deleteLocalBranch = vi.fn(
+  const deleteLocalBranch = recordCalls(
     (_input: Parameters<GitWorkflow.GitWorkflowService["Service"]["deleteLocalBranch"]>[0]) =>
       Effect.void,
   );
-  const runSetup = vi.fn(
+  const runSetup = recordCalls(
     options.runSetup ?? (() => Effect.succeed({ status: "no-script" as const })),
   );
-  const closeTerminal = vi.fn(options.closeTerminal ?? (() => Effect.void));
-  const generateBranchName = vi.fn(
+  const closeTerminal = recordCalls(options.closeTerminal ?? (() => Effect.void));
+  const generateBranchName = recordCalls(
     options.generateBranchName ?? (() => Effect.succeed({ branch: "generated-branch" })),
   );
-  const generateThreadTitle = vi.fn(
+  const generateThreadTitle = recordCalls(
     options.generateTitle ?? (() => Effect.succeed({ title: "Generated title" })),
   );
   const layerExternalServices = Layer.mergeAll(
     WorktreeSetupTracker.layer,
-    Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({ get: () => Effect.succeed(null) }),
-    Layer.mock(TerminalManager.TerminalManager)({ close: closeTerminal }),
-    Layer.mock(CheckpointStore.CheckpointStore)({
+    ProjectCloneTracker.layerTestWith(),
+    TerminalManager.layerTestWith({ close: closeTerminal }),
+    CheckpointStore.layerTestWith({
       isGitRepository: options.isGitRepository ?? (() => Effect.succeed(true)),
     }),
     Layer.succeed(ProjectService.ProjectService, {
@@ -235,7 +243,7 @@ function makeHarness(options: HarnessOptions = {}) {
       listShells: () => Effect.die("unused"),
       topologyRevision: Effect.succeed(0),
     }),
-    Layer.mock(GitWorkflow.GitWorkflowService)({
+    GitWorkflow.layerTestWith({
       repositoryRoot: () => Effect.succeed(project.workspaceRoot),
       createWorktree,
       renameBranch,
@@ -254,23 +262,15 @@ function makeHarness(options: HarnessOptions = {}) {
       deleteLocalBranch,
       ...options.git,
     }),
-    Layer.succeed(ProjectSetupScriptRunner.ProjectSetupScriptRunner, {
-      runForThread: runSetup,
-    }),
-    Layer.mock(TextGeneration.TextGeneration)({
+    ProjectSetupScriptRunner.layerTestWith(runSetup),
+    TextGeneration.layerTestWith({
       generateThreadTitle,
       generateBranchName,
     }),
     layerServerSettings,
     ProviderRegistryMock.layer(options.providers),
-    options.taskFolders ??
-      Layer.mock(TaskFolders.TaskFolders)({ plan: () => Effect.succeed(null) }),
-    options.managedFolders ??
-      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-        namedProjectsRoot: "/projects",
-        isScratchProject: () => Effect.succeed(false),
-        folderForThread: () => Effect.succeedNone,
-      }),
+    options.taskFolders ?? TaskFolders.layerTestWith(),
+    options.managedFolders ?? ManagedProjectFolders.layerTestWith(),
   );
   const interceptDispatch = options.dispatch;
   const layerLaunchThreads =
@@ -286,6 +286,19 @@ function makeHarness(options: HarnessOptions = {}) {
             });
           }),
         ).pipe(Layer.provide(layerThreadManagement));
+  const layerLaunchSettings =
+    options.getLaunchSettings === undefined
+      ? Layer.empty
+      : Layer.effect(
+          ServerSettings.ServerSettingsService,
+          Effect.gen(function* () {
+            const real = yield* ServerSettings.ServerSettingsService;
+            return ServerSettings.ServerSettingsService.of({
+              ...real,
+              getSettings: options.getLaunchSettings!,
+            });
+          }),
+        ).pipe(Layer.provide(layerServerSettings));
   const layerLaunch = ThreadLaunch.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -296,39 +309,36 @@ function makeHarness(options: HarnessOptions = {}) {
         ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layer), Layer.provide(layerDatabase)),
         NodeServices.layer,
         IdAllocator.layer,
-        options.getLaunchSettings === undefined
-          ? Layer.empty
-          : Layer.mock(ServerSettings.ServerSettingsService)({
-              getSettings: options.getLaunchSettings,
-            }),
+        layerLaunchSettings,
       ),
     ),
   );
-  const layerProjectedProjects = Layer.mock(ProjectStore.ProjectStoreV2)({
-    get: (requestedProjectId) =>
-      Effect.succeed(
-        requestedProjectId === projectId
-          ? Option.some({
-              projectId,
-              title: project.title,
-              workspaceRoot: project.workspaceRoot,
-              defaultModelSelection: project.defaultModelSelection,
-              defaultThreadEnvMode: null,
-              hasCustomTitle: false,
-              autoPull: false,
-              faviconPath: null,
-              projectIcon: null,
-              scripts: project.scripts,
-              trackedFolders: [],
-              pinnedAt: null,
-              archivedAt: null,
-              createdAt: project.createdAt,
-              updatedAt: project.updatedAt,
-              deletedAt: project.deletedAt,
-            })
-          : Option.none(),
-      ),
-  });
+  const layerProjectedProjects = Layer.effectDiscard(
+    Effect.gen(function* () {
+      const store = yield* ProjectStore.ProjectStoreV2;
+      yield* store.apply({
+        sequence: 1,
+        eventId: EventId.make(`seed:launch:${projectId}`),
+        aggregateKind: "project",
+        aggregateId: projectId,
+        occurredAt: project.createdAt,
+        commandId: null,
+        causationEventId: null,
+        correlationId: null,
+        metadata: {},
+        type: "project.created",
+        payload: {
+          projectId,
+          title: project.title,
+          workspaceRoot: project.workspaceRoot,
+          defaultModelSelection: project.defaultModelSelection,
+          scripts: project.scripts,
+          createdAt: project.createdAt,
+          updatedAt: project.updatedAt,
+        },
+      });
+    }).pipe(Effect.orDie),
+  ).pipe(Layer.provideMerge(ProjectStore.layer.pipe(Layer.provide(layerDatabase))));
   const layerTitleRegeneration = Layer.fresh(ThreadTitleRegeneration.layer).pipe(
     Layer.provide(
       Layer.mergeAll(
@@ -423,9 +433,9 @@ it.effect.each(
           harness.layer,
           NodeCrypto.layer,
           Scheduler.layer,
-          Layer.mock(SecretRequests.SecretRequests)({}),
+          SecretRequests.layerTestWith(),
           ManagedPolicy.layerTest(),
-          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          RemoteDelegation.layerTestWith(),
         ),
       ),
     );
@@ -531,7 +541,7 @@ it.effect("runs a thread-bound automation on the provider the thread uses now", 
         harness.layer,
         NodeCrypto.layer,
         Scheduler.layer,
-        Layer.mock(SecretRequests.SecretRequests)({}),
+        SecretRequests.layerTestWith(),
         ManagedPolicy.layerTest(),
       ),
     ),
@@ -1024,8 +1034,7 @@ function scratchHarness({ scratch = true }: { readonly scratch?: boolean } = {})
       detail: "Failed to resolve the VCS driver for this Git command.",
     });
   const harness = makeHarness({
-    managedFolders: Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
-      namedProjectsRoot: "/projects",
+    managedFolders: ManagedProjectFolders.layerTestWith({
       isScratchProject: (id) => Effect.succeed(scratch && id === projectId),
       folderForThread: (input) =>
         Effect.sync(() => {
@@ -1069,7 +1078,7 @@ function scratchHarness({ scratch = true }: { readonly scratch?: boolean } = {})
         harness.layer,
         NodeCrypto.layer,
         Scheduler.layer,
-        Layer.mock(SecretRequests.SecretRequests)({}),
+        SecretRequests.layerTestWith(),
         ManagedPolicy.layerTest(),
       ),
     ),

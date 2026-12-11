@@ -448,3 +448,21 @@ const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(SecretRequests, make);
+
+export const layerTestWith = (overrides: Partial<SecretRequests["Service"]> = {}) => {
+  const unimplemented = (name: string) =>
+    Effect.fn(`SecretRequests.${name}`)(() =>
+      Effect.die(new Error(`SecretRequests.layerTestWith: ${name}`)),
+    );
+  return Layer.succeed(
+    SecretRequests,
+    SecretRequests.of({
+      answer: unimplemented("answer"),
+      savedRef: Effect.fn("SecretRequests.savedRef")(() => Effect.succeedNone),
+      consume: unimplemented("consume"),
+      saveToFile: unimplemented("saveToFile"),
+      savePasted: unimplemented("savePasted"),
+      ...overrides,
+    }),
+  );
+};

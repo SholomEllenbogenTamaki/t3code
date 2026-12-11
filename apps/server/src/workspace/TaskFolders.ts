@@ -2003,3 +2003,29 @@ const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(TaskFolders, make);
+
+export const layerTestWith = (overrides: Partial<TaskFolders["Service"]> = {}) => {
+  const unimplemented = (name: string) =>
+    Effect.fn(`TaskFolders.${name}`)(() =>
+      Effect.die(new Error(`TaskFolders.layerTestWith: ${name}`)),
+    );
+  return Layer.succeed(
+    TaskFolders,
+    TaskFolders.of({
+      plan: Effect.fn("TaskFolders.plan")(() => Effect.succeed(null)),
+      create: unimplemented("create"),
+      createForProjectFolder: Effect.fn("TaskFolders.createForProjectFolder")(() =>
+        Effect.succeed(null),
+      ),
+      addRepository: unimplemented("addRepository"),
+      find: Effect.fn("TaskFolders.find")(() => Effect.succeed(null)),
+      remove: unimplemented("remove"),
+      removeWorktree: unimplemented("removeWorktree"),
+      worktreeThreadIds: Effect.fn("TaskFolders.worktreeThreadIds")(() => Effect.succeed([])),
+      renameBranch: unimplemented("renameBranch"),
+      restore: unimplemented("restore"),
+      layoutCommands: unimplemented("layoutCommands"),
+      ...overrides,
+    }),
+  );
+};

@@ -547,3 +547,27 @@ const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(ManagedProjectFolders, make);
+
+export const layerTestWith = (overrides: Partial<ManagedProjectFolders["Service"]> = {}) => {
+  const unimplemented = (name: string) =>
+    Effect.fn(`ManagedProjectFolders.${name}`)(() =>
+      Effect.die(new Error(`ManagedProjectFolders.layerTestWith: ${name}`)),
+    );
+  return Layer.succeed(
+    ManagedProjectFolders,
+    ManagedProjectFolders.of({
+      scratchRoot: Effect.succeedNone,
+      settledScratchRoot: Effect.succeedNone,
+      ensureScratchProject: Effect.die(
+        new Error("ManagedProjectFolders.layerTestWith: ensureScratchProject"),
+      ),
+      isScratchProject: Effect.fn("ManagedProjectFolders.isScratchProject")(() =>
+        Effect.succeed(false),
+      ),
+      folderForThread: Effect.fn("ManagedProjectFolders.folderForThread")(() => Effect.succeedNone),
+      namedProjectsRoot: "/projects",
+      createNamedProject: unimplemented("createNamedProject"),
+      ...overrides,
+    }),
+  );
+};

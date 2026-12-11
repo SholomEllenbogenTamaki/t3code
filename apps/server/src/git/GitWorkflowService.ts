@@ -671,3 +671,77 @@ export const layerGitOnly = Layer.effect(
     });
   }),
 );
+
+export const layerTestWith = (overrides: Partial<GitWorkflowService["Service"]> = {}) => {
+  const unimplemented = (name: string) =>
+    Effect.fn(`GitWorkflowService.${name}`)(() =>
+      Effect.die(new Error(`GitWorkflowService.layerTestWith: ${name}`)),
+    );
+  return Layer.succeed(
+    GitWorkflowService,
+    GitWorkflowService.of({
+      repositoryRoot: Effect.fn("GitWorkflowService.repositoryRoot")(() => Effect.succeed(null)),
+      hasCommit: Effect.fn("GitWorkflowService.hasCommit")(() => Effect.succeed(false)),
+      hasRefNamed: Effect.fn("GitWorkflowService.hasRefNamed")(() => Effect.succeed(false)),
+      status: unimplemented("status"),
+      localStatus: unimplemented("localStatus"),
+      currentBranch: Effect.fn("GitWorkflowService.currentBranch")(() => Effect.succeed(null)),
+      upstreamDivergence: Effect.fn("GitWorkflowService.upstreamDivergence")(() =>
+        Effect.succeed(null),
+      ),
+      remoteStatus: Effect.fn("GitWorkflowService.remoteStatus")(() => Effect.succeed(null)),
+      invalidateLocalStatus: Effect.fn("GitWorkflowService.invalidateLocalStatus")(
+        () => Effect.void,
+      ),
+      invalidateRemoteStatus: Effect.fn("GitWorkflowService.invalidateRemoteStatus")(
+        () => Effect.void,
+      ),
+      readStatusRefreshRefs: unimplemented("readStatusRefreshRefs"),
+      readStatusPoll: unimplemented("readStatusPoll"),
+      readRefSnapshot: unimplemented("readRefSnapshot"),
+      invalidateStatus: Effect.fn("GitWorkflowService.invalidateStatus")(() => Effect.void),
+      headPath: Effect.fn("GitWorkflowService.headPath")(() => Effect.succeed(null)),
+      pullCurrentBranch: unimplemented("pullCurrentBranch"),
+      autoPullDefaultBranch: unimplemented("autoPullDefaultBranch"),
+      runStackedAction: unimplemented("runStackedAction"),
+      resolvePullRequest: unimplemented("resolvePullRequest"),
+      preparePullRequestThread: unimplemented("preparePullRequestThread"),
+      listRefs: unimplemented("listRefs"),
+      createWorktree: unimplemented("createWorktree"),
+      updateWorktreeSubmodules: Effect.fn("GitWorkflowService.updateWorktreeSubmodules")(
+        () => Effect.void,
+      ),
+      listLocalBranchNames: Effect.fn("GitWorkflowService.listLocalBranchNames")(() =>
+        Effect.succeed([]),
+      ),
+      fetchRemote: Effect.fn("GitWorkflowService.fetchRemote")(() => Effect.void),
+      remoteExists: Effect.fn("GitWorkflowService.remoteExists")(() => Effect.succeed(false)),
+      remoteBranchExists: Effect.fn("GitWorkflowService.remoteBranchExists")(() =>
+        Effect.succeed(false),
+      ),
+      resolvePrimaryRemoteName: Effect.fn("GitWorkflowService.resolvePrimaryRemoteName")(() =>
+        Effect.succeed("origin"),
+      ),
+      resolvePublishedBranchRef: Effect.fn("GitWorkflowService.resolvePublishedBranchRef")(() =>
+        Effect.succeed(null),
+      ),
+      resolveRemoteTrackingCommit: unimplemented("resolveRemoteTrackingCommit"),
+      resolveWorktreeBaseRemote: Effect.fn("GitWorkflowService.resolveWorktreeBaseRemote")(() =>
+        Effect.succeed(null),
+      ),
+      fetchWorktreeBaseCommit: Effect.fn("GitWorkflowService.fetchWorktreeBaseCommit")(() =>
+        Effect.succeed(null),
+      ),
+      resolveDefaultBranchName: Effect.fn("GitWorkflowService.resolveDefaultBranchName")(() =>
+        Effect.succeed(null),
+      ),
+      removeWorktree: Effect.fn("GitWorkflowService.removeWorktree")(() => Effect.void),
+      pruneWorktrees: Effect.fn("GitWorkflowService.pruneWorktrees")(() => Effect.void),
+      deleteLocalBranch: Effect.fn("GitWorkflowService.deleteLocalBranch")(() => Effect.void),
+      createRef: unimplemented("createRef"),
+      switchRef: unimplemented("switchRef"),
+      renameBranch: unimplemented("renameBranch"),
+      ...overrides,
+    }),
+  );
+};

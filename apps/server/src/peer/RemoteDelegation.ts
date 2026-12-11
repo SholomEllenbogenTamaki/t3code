@@ -1186,3 +1186,21 @@ const terminalStatus = (status: string): "completed" | "failed" | "cancelled" | 
   status === "completed" || status === "failed" || status === "interrupted" ? status : "cancelled";
 
 export const layer = Layer.effect(RemoteDelegation, make);
+
+export const layerTestWith = (overrides: Partial<RemoteDelegation["Service"]> = {}) => {
+  const unimplemented = (name: string) =>
+    Effect.fn(`RemoteDelegation.${name}`)(() =>
+      Effect.die(new Error(`RemoteDelegation.layerTestWith: ${name}`)),
+    );
+  return Layer.succeed(
+    RemoteDelegation,
+    RemoteDelegation.of({
+      delegate: unimplemented("delegate"),
+      followUp: unimplemented("followUp"),
+      cancel: unimplemented("cancel"),
+      runStatus: Effect.fn("RemoteDelegation.runStatus")(() => Effect.succeed(null)),
+      start: Effect.fn("RemoteDelegation.start")(() => Effect.void),
+      ...overrides,
+    }),
+  );
+};

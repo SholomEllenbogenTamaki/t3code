@@ -246,3 +246,22 @@ export const make = Effect.gen(function* () {
 export const layer = Layer.effect(TextGeneration, make).pipe(
   Layer.provideMerge(TextGenerators.layer),
 );
+
+export const layerTestWith = (overrides: Partial<ProviderTextGeneration> = {}) => {
+  const unimplemented = (name: string) =>
+    Effect.fn(`TextGeneration.${name}`)(() =>
+      Effect.die(new Error(`TextGeneration.layerTestWith: ${name}`)),
+    );
+  return Layer.succeed(
+    TextGeneration,
+    TextGeneration.of({
+      generateCommitMessage: unimplemented("generateCommitMessage"),
+      generatePrContent: unimplemented("generatePrContent"),
+      generateBranchName: unimplemented("generateBranchName"),
+      generateThreadTitle: unimplemented("generateThreadTitle"),
+      generateReviewGuide: unimplemented("generateReviewGuide"),
+      generateTranscriptionPostProcessing: unimplemented("generateTranscriptionPostProcessing"),
+      ...overrides,
+    }),
+  );
+};

@@ -538,3 +538,22 @@ function describeCloneFailure(cause: Cause.Cause<unknown>): string {
 }
 
 export const layer = Layer.effect(ProjectCloneTracker, make);
+
+export const layerTestWith = (overrides: Partial<ProjectCloneTracker["Service"]> = {}) => {
+  const unimplemented = (name: string) =>
+    Effect.fn(`ProjectCloneTracker.${name}`)(() =>
+      Effect.die(new Error(`ProjectCloneTracker.layerTestWith: ${name}`)),
+    );
+  return Layer.succeed(
+    ProjectCloneTracker,
+    ProjectCloneTracker.of({
+      start: unimplemented("start"),
+      cancel: Effect.fn("ProjectCloneTracker.cancel")(() => Effect.succeed(false)),
+      retry: Effect.fn("ProjectCloneTracker.retry")(() => Effect.succeed(false)),
+      discard: Effect.fn("ProjectCloneTracker.discard")(() => Effect.void),
+      get: Effect.fn("ProjectCloneTracker.get")(() => Effect.succeed(null)),
+      stream: Stream.empty,
+      ...overrides,
+    }),
+  );
+};
