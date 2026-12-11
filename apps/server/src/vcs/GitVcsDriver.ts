@@ -2331,14 +2331,6 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
         .exists(path.join(topLevel, ".gitmodules"))
         .pipe(Effect.orElseSucceed(() => true));
       if (mayHaveSubmodules && (yield* listSubmodules(input.cwd)).length > 0) return false;
-      if (input.replace === true) {
-        yield* execute({
-          operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
-          cwd: input.cwd,
-          args: [...durableWrite, "update-ref", input.toCheckpointRef, commit],
-        });
-        return true;
-      }
       return yield* execute({
         operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
         cwd: input.cwd,
