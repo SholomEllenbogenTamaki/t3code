@@ -193,6 +193,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   DispatchModeLimit,
+  type DispatchModeLimitValue,
   exceededDispatchModeLimit,
   narrowToCeiling,
   type RuntimeModeCeiling,
@@ -464,6 +465,18 @@ export interface OrchestratorV2DispatchResult {
   readonly replayed?: true;
 }
 
+export interface DelegatedTaskCancel<E, R, A, E2, R2> {
+  readonly taskId: NodeId;
+  readonly command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.stop" }>;
+  readonly stopDescendants: (
+    dispatch: OrchestratorV2Shape["dispatch"],
+  ) => Effect.Effect<void, E, R>;
+  /** Rechecks the child's modes under its lock while it stops. */
+  readonly limit?: DispatchModeLimitValue;
+  /** The parent's own commands after a successful stop; `dispatch` takes only the parent's. */
+  readonly afterStop?: (dispatch: OrchestratorV2Shape["dispatch"]) => Effect.Effect<A, E2, R2>;
+}
+
 export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
@@ -480,6 +493,22 @@ export interface OrchestratorV2Shape {
       dispatch: OrchestratorV2Shape["dispatch"],
     ) => Effect.Effect<void, E, R>;
   }) => Effect.Effect<void, E | OrchestratorV2Error, R>;
+  /**
+   * cancelDelegatedTask for many tasks of one parent under a single hold of its lock. Each child
+   * stops on its own lock, several at once; `afterStop` then runs each task's parent commands in
+   * order, still under that hold. One task's failure leaves the others alone.
+   */
+  readonly cancelDelegatedTasks: <E, R, A, E2, R2>(input: {
+    readonly parentThreadId: ThreadId;
+    readonly tasks: ReadonlyArray<DelegatedTaskCancel<E, R, A, E2, R2>>;
+  }) => Effect.Effect<
+    ReadonlyArray<{
+      readonly stop: Exit.Exit<void, E | OrchestratorV2Error>;
+      readonly afterStop?: Exit.Exit<A, E2>;
+    }>,
+    never,
+    R | R2
+  >;
   readonly delegatedTaskResultPending: (
     childThreadId: ThreadId,
     taskId?: NodeId,
@@ -19315,22 +19344,41 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       effect.pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
   );
 
-  const cancelDelegatedTask: OrchestratorV2Shape["cancelDelegatedTask"] = Effect.fn(
-    "Orchestrator.cancelDelegatedTask",
-  )(function* (input) {
+  // Callers hold the parent's lock: the marker is a full write of the parent's task row.
+  const stopCancelledTask = Effect.fn("Orchestrator.stopCancelledTask")(function* <E, R>(
+    input: {
+      readonly taskId: NodeId;
+      readonly command: Extract<OrchestrationV2ServerCommand, { readonly type: "thread.stop" }>;
+      readonly stopDescendants: (
+        dispatch: OrchestratorV2Shape["dispatch"],
+      ) => Effect.Effect<void, E, R>;
+    },
+    task: OrchestrationV2Subagent | undefined,
+  ) {
     const { command } = input;
-    return yield* threadDispatch.withLock(
-      input.parentThreadId,
+    const child = yield* projectionStore
+      .getThreadRecords(command.threadId, ["runs", "messages", "subagents", "providerThreads"], {
+        messageRoles: ["user"],
+      })
+      .pipe(mapDispatchError(command));
+    const followUpRun = child.runs
+      .filter((run) => run.delegatedTaskId === input.taskId)
+      .toSorted((a, b) => b.ordinal - a.ordinal)[0];
+    const unsettled =
+      followUpRun === undefined
+        ? child.thread.forkedFrom?.type === "node" &&
+          child.thread.forkedFrom.nodeId === input.taskId &&
+          progressAfterTurn(child).state !== "result_available"
+        : delegatedTaskTerminalStatus(runOutcome(followUpRun)) === null ||
+          delegatedTaskAwaitsWork(delegatedTaskRuns(child, input.taskId), child);
+    yield* threadDispatch.withLock(
+      command.threadId,
       Effect.gen(function* () {
-        const { subagents } = yield* projectionStore
-          .getThreadRecords(input.parentThreadId, ["subagents"], { subagentIds: [input.taskId] })
-          .pipe(mapDispatchError(command));
-        const task = subagents.find(
-          (candidate) =>
-            candidate.id === input.taskId &&
-            candidate.origin === "app_owned" &&
-            candidate.childThreadId === command.threadId &&
-            isOrchestrationV2WorkActive(candidate.status),
+        // Hold intake closed until descendants stop and this thread's Stop commits.
+        yield* input.stopDescendants((command) =>
+          commandThreadId(command) === input.command.threadId
+            ? dispatchWithReceiptEffect(command)
+            : dispatchWithReceipt(command),
         );
         const child = yield* projectionStore
           .getThreadRecords(
@@ -19342,48 +19390,118 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const followUpRun = child.runs
           .filter((run) => run.delegatedTaskId === input.taskId)
           .toSorted((a, b) => b.ordinal - a.ordinal)[0];
-        const unsettled =
-          followUpRun === undefined
-            ? child.thread.forkedFrom?.type === "node" &&
-              child.thread.forkedFrom.nodeId === input.taskId &&
-              progressAfterTurn(child).state !== "result_available"
-            : delegatedTaskTerminalStatus(runOutcome(followUpRun)) === null ||
-              delegatedTaskAwaitsWork(delegatedTaskRuns(child, input.taskId), child);
-        yield* threadDispatch.withLock(
-          command.threadId,
-          Effect.gen(function* () {
-            // Hold intake closed until descendants stop and this thread's Stop commits.
-            yield* input.stopDescendants((command) =>
-              commandThreadId(command) === input.command.threadId
-                ? dispatchWithReceiptEffect(command)
-                : dispatchWithReceipt(command),
-            );
-            const child = yield* projectionStore
-              .getThreadRecords(
-                command.threadId,
-                ["runs", "messages", "subagents", "providerThreads"],
-                { messageRoles: ["user"] },
-              )
-              .pipe(mapDispatchError(command));
-            const followUpRun = child.runs
-              .filter((run) => run.delegatedTaskId === input.taskId)
-              .toSorted((a, b) => b.ordinal - a.ordinal)[0];
-            const activeRun = child.runs
-              .filter(isLiveRun)
-              .toSorted((a, b) => b.ordinal - a.ordinal)[0];
-            const cancelledRun = followUpRun ?? activeRun ?? progressAfterTurn(child).resultRun;
-            const now = yield* DateTime.now;
-            const cancelledTask =
-              task !== undefined && unsettled && cancelledRun !== undefined
-                ? { ...task, cancelledRunId: cancelledRun.id, updatedAt: now }
-                : undefined;
-            // The marker, Stop receipt and interrupt outbox commit together under both locks.
-            yield* dispatchWithReceiptEffect(command, [], cancelledTask);
-          }),
-        );
-        yield* finalizeAppOwnedSubagent(command.threadId).pipe(mapDispatchError(command));
+        const activeRun = child.runs.filter(isLiveRun).toSorted((a, b) => b.ordinal - a.ordinal)[0];
+        const cancelledRun = followUpRun ?? activeRun ?? progressAfterTurn(child).resultRun;
+        const now = yield* DateTime.now;
+        const cancelledTask =
+          task !== undefined && unsettled && cancelledRun !== undefined
+            ? { ...task, cancelledRunId: cancelledRun.id, updatedAt: now }
+            : undefined;
+        // The marker, Stop receipt and interrupt outbox commit together under both locks.
+        yield* dispatchWithReceiptEffect(command, [], cancelledTask);
       }),
     );
+  });
+
+  // Each child's stop waits on its own lock and the database, not on its siblings.
+  const CANCEL_STOP_CONCURRENCY = 16;
+
+  const cancelDelegatedTasks = Effect.fn("Orchestrator.cancelDelegatedTasks")(function* <
+    E,
+    R,
+    A,
+    E2,
+    R2,
+  >(input: {
+    readonly parentThreadId: ThreadId;
+    readonly tasks: ReadonlyArray<DelegatedTaskCancel<E, R, A, E2, R2>>;
+  }) {
+    // Only the parent's own commands may skip the lock this call already holds.
+    const parentDispatch: OrchestratorV2Shape["dispatch"] = (command) =>
+      commandThreadId(command) === input.parentThreadId
+        ? dispatchWithReceiptEffect(command)
+        : Effect.fail(
+            new OrchestratorDispatchError({
+              commandId: command.commandId,
+              commandType: command.type,
+              cause: `A cancelled task's follow-up command must target its parent ${input.parentThreadId}.`,
+            }),
+          );
+    return yield* threadDispatch.withLock(
+      input.parentThreadId,
+      Effect.gen(function* () {
+        const rows = yield* projectionStore
+          .getThreadRecords(input.parentThreadId, ["subagents"], {
+            subagentIds: input.tasks.map((task) => task.taskId),
+            omitSubagentPrompts: true,
+          })
+          .pipe(
+            Effect.mapError(
+              (cause) => new OrchestratorProjectionError({ threadId: input.parentThreadId, cause }),
+            ),
+            Effect.exit,
+          );
+        const withLimit = <A, E, R>(
+          limit: DispatchModeLimitValue | undefined,
+          effect: Effect.Effect<A, E, R>,
+        ) =>
+          limit === undefined ? effect : Effect.provideService(effect, DispatchModeLimit, limit);
+        const stops = yield* Effect.forEach(
+          input.tasks,
+          (cancel) =>
+            Exit.isFailure(rows)
+              ? Effect.succeed(rows)
+              : withLimit(
+                  cancel.limit,
+                  stopCancelledTask(
+                    cancel,
+                    rows.value.subagents.find(
+                      (candidate) =>
+                        candidate.id === cancel.taskId &&
+                        candidate.origin === "app_owned" &&
+                        candidate.childThreadId === cancel.command.threadId &&
+                        isOrchestrationV2WorkActive(candidate.status),
+                    ),
+                  ),
+                ).pipe(Effect.exit),
+          { concurrency: CANCEL_STOP_CONCURRENCY },
+        );
+        // Settling a task and its parent commands read and write the parent's rows, one at a time.
+        return yield* Effect.forEach(
+          input.tasks,
+          Effect.fnUntraced(function* (cancel, index) {
+            let stop: Exit.Exit<void, E | OrchestratorV2Error> = stops[index]!;
+            if (Exit.isSuccess(stop)) {
+              stop = yield* withLimit(
+                cancel.limit,
+                finalizeAppOwnedSubagent(cancel.command.threadId).pipe(
+                  mapDispatchError(cancel.command),
+                ),
+              ).pipe(Effect.exit);
+            }
+            if (!Exit.isSuccess(stop) || cancel.afterStop === undefined) {
+              return { stop } as { stop: typeof stop; afterStop?: Exit.Exit<A, E2> };
+            }
+            return { stop, afterStop: yield* Effect.exit(cancel.afterStop(parentDispatch)) };
+          }),
+        );
+      }),
+    );
+  });
+
+  const cancelDelegatedTask = Effect.fn("Orchestrator.cancelDelegatedTask")(function* <E, R>(
+    input: Pick<
+      DelegatedTaskCancel<E, R, never, never, never>,
+      "taskId" | "command" | "stopDescendants"
+    > & {
+      readonly parentThreadId: ThreadId;
+    },
+  ) {
+    const [result] = yield* cancelDelegatedTasks<E, R, never, never, never>({
+      parentThreadId: input.parentThreadId,
+      tasks: [input],
+    });
+    return yield* result!.stop;
   });
 
   const shellProjectionError = (cause: unknown) =>
@@ -19400,6 +19518,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     recoverDelegatedTasks,
     recoverDelegatedTask,
     cancelDelegatedTask,
+    cancelDelegatedTasks,
     delegatedTaskResultPending,
     interruptRunFollowingRestart,
     restartContinuationPending: Effect.fn("OrchestratorV2.restartContinuationPending")(
