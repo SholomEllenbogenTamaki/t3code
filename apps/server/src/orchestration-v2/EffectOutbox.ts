@@ -186,6 +186,8 @@ export const SETTLED_EFFECT_RETENTION = Duration.days(7);
 // Long enough to cover a message's turn start behind a busy backlog; short enough that a thread
 // nobody acts on stops jumping the queue.
 const PRIORITIZED_THREAD_WINDOW = Duration.minutes(1);
+// Then the oldest effect goes next, so steady priority traffic cannot starve the backlog.
+const MAX_PRIORITY_CLAIMS_IN_A_ROW = 8;
 const PRUNE_BATCH_SIZE = 500;
 
 export interface OrchestrationEffectV2 {
@@ -452,6 +454,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       }
       return Array.from(prioritizedThreads.keys());
     };
+    let priorityClaimsInARow = 0;
 
     const service: EffectOutboxV2Shape = {
       prioritizeThread: (threadId) =>
@@ -700,9 +703,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           while (true) {
             const prioritized = livePrioritizedThreads(DateTime.toEpochMillis(now));
             const rows =
-              prioritized.length === 0
+              prioritized.length === 0 || priorityClaimsInARow >= MAX_PRIORITY_CLAIMS_IN_A_ROW
                 ? []
                 : yield* claimStatement(prioritized).pipe(Effect.withTracerEnabled(false));
+            priorityClaimsInARow = rows[0] === undefined ? 0 : priorityClaimsInARow + 1;
             const row =
               rows[0] ??
               (yield* claimStatement(undefined).pipe(Effect.withTracerEnabled(false)))[0];

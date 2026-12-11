@@ -2488,6 +2488,33 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }).pipe(Effect.provide(Layer.fresh(layerEffectOutboxProvided))),
   );
 
+  it.effect("claims the oldest effect after eight prioritized claims in a row", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const workerId = "priority-streak-worker";
+      const commandId = CommandId.make("command:foundation-priority-streak");
+      const thread = (name: string) => ThreadId.make(`thread:foundation-priority-streak:${name}`);
+      const effect = (name: string) => ({
+        id: `effect:foundation-priority-streak:${name}`,
+        commandId,
+        threadId: thread(name),
+        request: { type: "terminal.cleanup" as const },
+      });
+      const hot = Array.from({ length: 10 }, (_, index) => `hot-${index}`);
+      yield* outbox.enqueue([effect("backlog")]);
+      yield* TestClock.adjust("1 second");
+      yield* outbox.enqueue(hot.map(effect));
+      yield* Effect.forEach(hot, (name) => outbox.prioritizeThread(thread(name)));
+
+      const claimed = yield* Effect.forEach(hot.slice(0, 9), () =>
+        Effect.map(outbox.claimNext({ workerId }), (next) =>
+          Option.getOrUndefined(next)?.id.replace("effect:foundation-priority-streak:", ""),
+        ),
+      );
+      assert.deepEqual(claimed, [...hot.slice(0, 8), "backlog"]);
+    }).pipe(Effect.provide(Layer.fresh(layerEffectOutboxProvided))),
+  );
+
   it.effect("runs distinct threads concurrently while serializing effects within a thread", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
