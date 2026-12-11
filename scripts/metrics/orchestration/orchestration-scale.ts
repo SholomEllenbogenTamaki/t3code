@@ -372,7 +372,9 @@ const startServer = Effect.fn("orchestrationScale.startServer")(function* (
     OTEL_SDK_DISABLED: "true",
     ...(hostEnvironment.T3_BENCH_PARENT_TRACE === undefined ? {} : { T3_BENCH_PARENT_TRACE: "1" }),
     // Profiled runs keep every rotated trace file for the per-phase span summary.
-    ...(keepTrace ? { T3CODE_TRACE_MAX_FILES: "100000" } : {}),
+    ...(keepTrace
+      ? { T3CODE_TRACE_MAX_FILES: "100000", T3CODE_TRACE_MAX_BYTES: "4000000000" }
+      : {}),
   };
   const port = yield* freePort;
   const started = yield* nowMs;
@@ -698,12 +700,21 @@ const makeControl = (
           new MetricsError({ message: `${name}: ${encodeJson(result.value).slice(0, 400)}` }),
       ),
     );
-  /** Failed stops in one bulk result: its `failed` rows, plus any id it did not match. */
-  const bulkFailures = (value: unknown, expected: number | null) => {
-    const result = record(value);
-    const failed = ((result.failed as ReadonlyArray<unknown> | undefined) ?? []).length;
-    const matched = Number(result.matched ?? 0);
-    return failed + (expected === null ? 0 : Math.max(0, expected - matched));
+  /** Failed stops in one bulk call: its `failed` rows plus any id it did not match; prints the first. */
+  const bulkFailures = (
+    result: { readonly isError: boolean; readonly value: unknown },
+    expected: number,
+  ) => {
+    const value = record(result.value);
+    const failed = (value.failed as ReadonlyArray<unknown> | undefined) ?? [];
+    const count = result.isError
+      ? expected
+      : failed.length + Math.max(0, expected - Number(value.matched ?? 0));
+    return count === 0
+      ? Effect.succeed(0)
+      : Console.error(
+          `  bulk task_cancel: ${count} failed, e.g. ${encodeJson(result.isError ? result.value : failed[0]).slice(0, 700)}`,
+        ).pipe(Effect.as(count));
   };
   return {
     bulk,
@@ -783,11 +794,7 @@ const makeControl = (
         return Effect.forEach(chunks, (chunk) =>
           agent
             .call(CONTROL_TOOLS.cancel, { taskIds: chunk, reason: "orchestration-scale stop" })
-            .pipe(
-              Effect.map((result) =>
-                result.isError ? chunk.length : bulkFailures(result.value, chunk.length),
-              ),
-            ),
+            .pipe(Effect.flatMap((result) => bulkFailures(result, chunk.length))),
         ).pipe(Effect.map((errors) => errors.reduce<number>((sum, value) => sum + value, 0)));
       }
       return Effect.forEach(
@@ -799,24 +806,6 @@ const makeControl = (
         { concurrency },
       ).pipe(Effect.map((errors) => errors.reduce<number>((sum, value) => sum + value, 0)));
     },
-    /** Stops every open task: `all: true` where bulk exists, else one call per known open id. */
-    cancelAll: (open: ReadonlyArray<string>, concurrency: number) =>
-      bulk
-        ? agent
-            .call(CONTROL_TOOLS.cancel, { all: true, reason: "orchestration-scale stop" })
-            .pipe(
-              Effect.map((result) =>
-                result.isError ? open.length : bulkFailures(result.value, null),
-              ),
-            )
-        : Effect.forEach(
-            open,
-            (taskId) =>
-              agent
-                .call(CONTROL_TOOLS.cancel, { taskId, reason: "orchestration-scale stop" })
-                .pipe(Effect.map((result) => (result.isError ? 1 : 0))),
-            { concurrency },
-          ).pipe(Effect.map((errors) => errors.reduce<number>((sum, value) => sum + value, 0))),
     threadList: agent.call(CONTROL_TOOLS.threadList, { limit: 50 }),
     threadRead: (threadId: string) => agent.call(CONTROL_TOOLS.threadRead, { threadId, limit: 20 }),
   };
@@ -1140,7 +1129,7 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
     ),
   );
   yield* Console.error(
-    `  ${tools.names.size} MCP tools; control: ${control.bulk ? "bulk task_cancel (list, taskIds, all)" : "single-task loop"}`,
+    `  ${tools.names.size} MCP tools; control: ${control.bulk ? "bulk task_cancel (list, taskIds)" : "single-task loop"}`,
   );
   samples.rssBeforeKB = (yield* procStat(server.pid)).rssKB;
 
@@ -1392,7 +1381,9 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
     "stopAll",
     Effect.gen(function* () {
       const started = yield* nowMs;
-      const cancelErrors = yield* control.cancelAll(remaining, workload.concurrency);
+      // The ids, not `all: true`: a child whose turn ended but whose run the server has not
+      // settled is still open there, and a Stop then ends it interrupted, by design.
+      const cancelErrors = yield* control.cancel(remaining, workload.concurrency);
       const requestMs = Math.round((yield* nowMs) - started);
       const since = Effect.map(nowMs, (now) => Math.round(now - started));
       // After a restart the held agents died with the old server, so only the database can tell.
@@ -1542,7 +1533,13 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
       name.startsWith("server.trace.ndjson"),
     );
     const summary = spanSummary(windows);
-    for (const name of traces) summary.addFile(yield* fs.readFileString(path.join(logs, name)));
+    const kept = path.join(workload.profileDir, `n${n}-traces`);
+    yield* fs.makeDirectory(kept, { recursive: true });
+    for (const name of traces) {
+      summary.addFile(yield* fs.readFileString(path.join(logs, name)));
+      // Kept for the span tools; the case's state goes when it ends.
+      yield* fs.copyFile(path.join(logs, name), path.join(kept, name));
+    }
     const file = path.join(workload.profileDir, `n${n}-spans.json`);
     yield* fs.writeFileString(file, encodeJson(summary.result()));
     yield* Console.error(`  span summary per phase: ${file}`);
@@ -1735,7 +1732,7 @@ const workloadFlags = {
   ),
   control: Flag.Literals("control", ["auto", "loop"]).pipe(
     Flag.withDescription(
-      "auto: bulk task_cancel (list, taskIds, all) where the checkout has it. loop: one task_cancel per task everywhere, for 1000 calls vs 1.",
+      "auto: bulk task_cancel (list, taskIds) where the checkout has it. loop: one task_cancel per task everywhere, for 1000 calls vs 1.",
     ),
     Flag.withDefault("auto" as const),
   ),
@@ -1917,7 +1914,7 @@ Each case (one per --n) measures, in order:
   restart     With --restart: the server restarts with held tasks open before stop-all; ready and recovery time.
 Every phase also records server loop delay and the bytes and messages a web-like client (shell plus the parent thread) received. Correctness checks print as they run and land in the file.
 
-The control adapter reads tools/list: where task_cancel advertises \`taskIds\`, stops go through it in bulk (\`list: true\`, \`taskIds\`, \`all: true\`) and the final sweep also times the task list; elsewhere, or with --control loop, it calls task_cancel once per task. Delegation and the per-task result check always use delegate_task and task_status.
+The control adapter reads tools/list: where task_cancel advertises \`taskIds\`, stops go through it in bulk (\`list: true\`, then \`taskIds\`) and the final sweep also times the task list; elsewhere, or with --control loop, it calls task_cancel once per task. Delegation and the per-task result check always use delegate_task and task_status.
 
 On a clean Ubuntu VM after \`vp i\`:
   systemd-run --user --scope -p MemoryMax=12G node scripts/metrics/orchestration/orchestration-scale.ts run --n 10,100,1000 --cpu-profile --out orchestration-scale.json
