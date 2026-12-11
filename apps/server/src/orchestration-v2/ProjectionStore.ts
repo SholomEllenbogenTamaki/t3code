@@ -1642,11 +1642,34 @@ const forkRunIdsJson = Schema.fromJsonString(Schema.Array(RunId));
 const decodeForkRunIds = Schema.decodeUnknownEffect(forkRunIdsJson);
 const encodeForkRunIds = Schema.encodeEffect(forkRunIdsJson);
 
-const decodeThreadPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema),
+// A thread or run row is read many times between writes, and its stored text always decodes to
+// the same record, so the most recent decodes are kept by that text. Records are never mutated.
+const DECODED_PAYLOAD_CACHE_SIZE = 256;
+const decodeByStoredText = <A, E, R>(decode: (input: unknown) => Effect.Effect<A, E, R>) => {
+  const decoded = new Map<string, A>();
+  return (input: unknown): Effect.Effect<A, E, R> => {
+    if (typeof input !== "string") return decode(input);
+    const cached = decoded.get(input);
+    if (cached !== undefined) {
+      decoded.delete(input);
+      decoded.set(input, cached);
+      return Effect.succeed(cached);
+    }
+    return Effect.tap(decode(input), (value) =>
+      Effect.sync(() => {
+        decoded.set(input, value);
+        if (decoded.size > DECODED_PAYLOAD_CACHE_SIZE) {
+          decoded.delete(decoded.keys().next().value!);
+        }
+      }),
+    );
+  };
+};
+const decodeThreadPayload = decodeByStoredText(
+  Schema.decodeUnknownEffect(Schema.fromJsonString(OrchestrationV2AppThreadJsonSchema)),
 );
-const decodeRunPayload = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2RunJsonSchema),
+const decodeRunPayload = decodeByStoredText(
+  Schema.decodeUnknownEffect(Schema.fromJsonString(OrchestrationV2RunJsonSchema)),
 );
 const decodeRunAttemptPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2RunAttemptJsonSchema),
