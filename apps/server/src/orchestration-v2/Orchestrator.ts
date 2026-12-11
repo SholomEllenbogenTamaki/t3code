@@ -18774,6 +18774,43 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     });
 
+  // finalizeAppOwnedSubagent's own early exits, read without the parent's lock: every task of the
+  // child has its result and sent it, and no question is left to dismiss. Later child changes
+  // each bring their own sync, so skipping this one drops no update.
+  const childSettledWithParent = Effect.fn("Orchestrator.childSettledWithParent")(function* (
+    childThreadId: ThreadId,
+    parentThreadId: ThreadId,
+  ) {
+    const child = yield* projectionStore.getThreadRecords(childThreadId, [
+      "contextTransfers",
+      "runtimeRequests",
+    ]);
+    const resultSent = child.contextTransfers.some(
+      (transfer) =>
+        transfer.type === "subagent_result" &&
+        transfer.sourceThreadId === childThreadId &&
+        transfer.targetThreadId === parentThreadId,
+    );
+    if (!resultSent) return false;
+    if (
+      child.runtimeRequests.some(
+        (request) =>
+          request.status === "pending" &&
+          request.kind === "user_input" &&
+          request.responseCapability.type === "message",
+      )
+    )
+      return false;
+    const { subagents } = yield* projectionStore.getThreadRecords(parentThreadId, ["subagents"], {
+      subagentChildThreadIds: [childThreadId],
+      omitSubagentPrompts: true,
+    });
+    return subagents.every(
+      (task) =>
+        task.origin !== "app_owned" || task.childThreadId !== childThreadId || task.result !== null,
+    );
+  });
+
   const parentTaskSyncRetries = yield* FiberSet.make();
   const syncDelegatedParentTask = Effect.fn("Orchestrator.syncDelegatedParentTask")(function* (
     childThreadId: ThreadId,
@@ -18781,6 +18818,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   ) {
     const parentThreadId = yield* appOwnedSubagentParentThreadId(childThreadId);
     if (parentThreadId === undefined) return;
+    if (!options.retry && (yield* childSettledWithParent(childThreadId, parentThreadId))) return;
     const finalize = finalizeAppOwnedSubagent(
       childThreadId,
       options.syncRunId === undefined ? undefined : { syncRunId: options.syncRunId },

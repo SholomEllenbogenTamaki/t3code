@@ -74,9 +74,9 @@ import {
 } from "./report.ts";
 
 /**
- * The MCP tools the control adapter uses. main has only the single-task tools; a checkout that
- * advertises a bulk tool (read from `tools/list` at runtime) gets it instead of a loop. The bulk
- * names and argument shapes are provisional: wire them here once the bulk tools land.
+ * The MCP tools the control adapter uses. A checkout whose `task_cancel` advertises `taskIds`
+ * (read from `tools/list` at runtime) lists and stops in bulk through it; older ones (main before
+ * bulk control) loop over single-task calls.
  */
 const CONTROL_TOOLS = {
   delegate: "delegate_task",
@@ -84,21 +84,9 @@ const CONTROL_TOOLS = {
   cancel: "task_cancel",
   threadList: "t3_thread_list",
   threadRead: "t3_thread_read",
-  bulk: {
-    listTasks: {
-      names: ["task_list", "list_tasks", "tasks_list"],
-      args: (taskIds: ReadonlyArray<string>) => ({ taskIds }),
-    },
-    cancelMany: {
-      names: ["task_cancel_many", "tasks_cancel", "cancel_tasks"],
-      args: (taskIds: ReadonlyArray<string>) => ({ taskIds }),
-    },
-    delegateMany: {
-      names: ["delegate_tasks", "delegate_task_batch", "delegate_many"],
-      args: (tasks: ReadonlyArray<DelegateArgs>) => ({ tasks }),
-      batch: 20,
-    },
-  },
+  bulkInput: "taskIds",
+  listLimit: 200,
+  cancelLimit: 1_000,
 } as const;
 
 const PARENT_INSTANCE = ProviderInstanceId.make("benchParent");
@@ -134,12 +122,14 @@ interface Workload {
   readonly steps: number;
   readonly stepMs: number;
   readonly restart: boolean;
+  /** `loop` forces single-task calls even where bulk `task_cancel` exists. */
+  readonly control: "auto" | "loop";
   readonly profileDir: string | undefined;
   readonly workDir: string;
 }
 
 const workloadName = (workload: Workload) =>
-  `n=${workload.ns.join(",")} c=${workload.concurrency} steps=${workload.steps} stepMs=${workload.stepMs}${workload.restart ? " restart" : ""}`;
+  `n=${workload.ns.join(",")} c=${workload.concurrency} steps=${workload.steps} stepMs=${workload.stepMs}${workload.restart ? " restart" : ""}${workload.control === "loop" ? " control=loop" : ""}`;
 
 const record = (value: unknown): Record<string, unknown> =>
   typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
@@ -382,7 +372,9 @@ const startServer = Effect.fn("orchestrationScale.startServer")(function* (
     OTEL_SDK_DISABLED: "true",
     ...(hostEnvironment.T3_BENCH_PARENT_TRACE === undefined ? {} : { T3_BENCH_PARENT_TRACE: "1" }),
     // Profiled runs keep every rotated trace file for the per-phase span summary.
-    ...(keepTrace ? { T3CODE_TRACE_MAX_FILES: "100000" } : {}),
+    ...(keepTrace
+      ? { T3CODE_TRACE_MAX_FILES: "100000", T3CODE_TRACE_MAX_BYTES: "4000000000" }
+      : {}),
   };
   const port = yield* freePort;
   const started = yield* nowMs;
@@ -647,9 +639,15 @@ const parentAgent = Effect.fn("orchestrationScale.parentAgent")(function* (dir: 
   return {
     state,
     tools: request("GET", "/tools").pipe(
-      Effect.map(
-        (value) => new Set((record(value).tools as ReadonlyArray<string> | undefined) ?? []),
-      ),
+      Effect.map((value) => ({
+        names: new Set((record(value).tools as ReadonlyArray<string> | undefined) ?? []),
+        /** Each tool's input property names, from its advertised schema. */
+        inputs: new Map(
+          Object.entries(record(record(value).inputs)).map(
+            ([name, keys]) => [name, new Set(keys as ReadonlyArray<string>)] as const,
+          ),
+        ),
+      })),
     ),
     call: (name: string, args: unknown) =>
       request("POST", "/call", { name, arguments: args }).pipe(
@@ -689,13 +687,20 @@ const taskView = (value: unknown): TaskView => {
   };
 };
 
-const makeControl = (agent: ParentAgent, tools: ReadonlySet<string>) => {
-  const pick = (names: ReadonlyArray<string>) => names.find((name) => tools.has(name)) ?? null;
-  const names = {
-    listTasks: pick(CONTROL_TOOLS.bulk.listTasks.names),
-    cancelMany: pick(CONTROL_TOOLS.bulk.cancelMany.names),
-    delegateMany: pick(CONTROL_TOOLS.bulk.delegateMany.names),
-  };
+interface TaskRow {
+  readonly taskId: string;
+  readonly title: string | null;
+  readonly status: string | null;
+}
+
+const makeControl = (
+  agent: ParentAgent,
+  tools: Effect.Success<ParentAgent["tools"]>,
+  mode: Workload["control"],
+) => {
+  const bulk =
+    mode === "auto" &&
+    (tools.inputs.get(CONTROL_TOOLS.cancel)?.has(CONTROL_TOOLS.bulkInput) ?? false);
   const callOk = (name: string, args: unknown) =>
     agent.call(name, args).pipe(
       Effect.filterOrFail(
@@ -704,34 +709,27 @@ const makeControl = (agent: ParentAgent, tools: ReadonlySet<string>) => {
           new MetricsError({ message: `${name}: ${encodeJson(result.value).slice(0, 400)}` }),
       ),
     );
+  /** Failed stops in one bulk call: its `failed` rows plus any id it did not match; prints the first. */
+  const bulkFailures = (
+    result: { readonly isError: boolean; readonly value: unknown },
+    expected: number,
+  ) => {
+    const value = record(result.value);
+    const failed = (value.failed as ReadonlyArray<unknown> | undefined) ?? [];
+    const count = result.isError
+      ? expected
+      : failed.length + Math.max(0, expected - Number(value.matched ?? 0));
+    return count === 0
+      ? Effect.succeed(0)
+      : Console.error(
+          `  bulk task_cancel: ${count} failed, e.g. ${encodeJson(result.isError ? result.value : failed[0]).slice(0, 700)}`,
+        ).pipe(Effect.as(count));
+  };
   return {
-    names,
+    bulk,
     /** One entry per child: its task id and the latency of the call that created it. */
-    delegate: (all: ReadonlyArray<DelegateArgs>, concurrency: number) => {
-      const many = names.delegateMany;
-      if (many !== null) {
-        const batches: DelegateArgs[][] = [];
-        for (let index = 0; index < all.length; index += CONTROL_TOOLS.bulk.delegateMany.batch) {
-          batches.push(all.slice(index, index + CONTROL_TOOLS.bulk.delegateMany.batch));
-        }
-        return Effect.forEach(
-          batches,
-          (batch) =>
-            agent.call(many, CONTROL_TOOLS.bulk.delegateMany.args(batch)).pipe(
-              Effect.map((result) => {
-                const tasks =
-                  (record(result.value).tasks as ReadonlyArray<unknown> | undefined) ?? [];
-                return batch.map((_, index) => ({
-                  ms: result.ms,
-                  error: result.isError ? encodeJson(result.value).slice(0, 400) : null,
-                  taskId: text(record(tasks[index]).taskId),
-                }));
-              }),
-            ),
-          { concurrency },
-        ).pipe(Effect.map((results) => results.flat()));
-      }
-      return Effect.forEach(
+    delegate: (all: ReadonlyArray<DelegateArgs>, concurrency: number) =>
+      Effect.forEach(
         all,
         (args) =>
           agent.call(CONTROL_TOOLS.delegate, args).pipe(
@@ -745,25 +743,39 @@ const makeControl = (agent: ParentAgent, tools: ReadonlySet<string>) => {
             ),
           ),
         { concurrency },
-      );
-    },
+      ),
     status: (taskId: string) => callOk(CONTROL_TOOLS.status, { taskId }),
-    statuses: (taskIds: ReadonlyArray<string>, concurrency: number) => {
-      const list = names.listTasks;
-      if (list !== null) {
-        return callOk(list, CONTROL_TOOLS.bulk.listTasks.args(taskIds)).pipe(
-          Effect.map((result) => {
-            const value = result.value;
-            const tasks = Array.isArray(value)
-              ? value
-              : ((record(value).tasks as ReadonlyArray<unknown> | undefined) ?? []);
-            return new Map(
-              tasks.map((task) => [String(record(task).taskId), taskView(task)] as const),
-            );
-          }),
+    /** Every task row on the parent through `task_cancel` `list: true`, page by page. */
+    list: Effect.fn("orchestrationScale.listTasks")(function* (status?: string) {
+      const rows: TaskRow[] = [];
+      let counts: Record<string, unknown> = {};
+      let cursor: number | null = 0;
+      let calls = 0;
+      while (cursor !== null) {
+        const result = record(
+          (yield* callOk(CONTROL_TOOLS.cancel, {
+            list: true,
+            limit: CONTROL_TOOLS.listLimit,
+            ...(cursor > 0 ? { cursor } : {}),
+            ...(status === undefined ? {} : { status }),
+          })).value,
         );
+        calls++;
+        counts = record(result.counts);
+        for (const task of (result.tasks as ReadonlyArray<unknown> | undefined) ?? []) {
+          const row = record(task);
+          rows.push({
+            taskId: String(row.taskId),
+            title: text(row.title),
+            status: text(row.status),
+          });
+        }
+        cursor = typeof result.nextCursor === "number" ? result.nextCursor : null;
       }
-      return Effect.forEach(
+      return { rows, counts, calls };
+    }),
+    statuses: (taskIds: ReadonlyArray<string>, concurrency: number) =>
+      Effect.forEach(
         taskIds,
         (taskId) =>
           agent
@@ -780,12 +792,19 @@ const makeControl = (agent: ParentAgent, tools: ReadonlySet<string>) => {
               ),
             ),
         { concurrency },
-      ).pipe(Effect.map((entries) => new Map(entries)));
-    },
+      ).pipe(Effect.map((entries) => new Map(entries))),
+    /** Stops these tasks: one `taskIds` call per 1000 where bulk exists, else one call each. */
     cancel: (taskIds: ReadonlyArray<string>, concurrency: number) => {
-      const many = names.cancelMany;
-      if (many !== null) {
-        return callOk(many, CONTROL_TOOLS.bulk.cancelMany.args(taskIds)).pipe(Effect.as(0));
+      if (bulk) {
+        const chunks: string[][] = [];
+        for (let index = 0; index < taskIds.length; index += CONTROL_TOOLS.cancelLimit) {
+          chunks.push(taskIds.slice(index, index + CONTROL_TOOLS.cancelLimit));
+        }
+        return Effect.forEach(chunks, (chunk) =>
+          agent
+            .call(CONTROL_TOOLS.cancel, { taskIds: chunk, reason: "orchestration-scale stop" })
+            .pipe(Effect.flatMap((result) => bulkFailures(result, chunk.length))),
+        ).pipe(Effect.map((errors) => errors.reduce<number>((sum, value) => sum + value, 0)));
       }
       return Effect.forEach(
         taskIds,
@@ -1109,7 +1128,7 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
   });
   yield* holdTurn("fanout");
   const tools = yield* agent.tools;
-  const control = makeControl(agent, tools);
+  const control = makeControl(agent, tools, workload.control);
   // The child provider advertises its model only once its first ACP probe finished.
   yield* agent.call("orchestrator_capabilities", { search: CHILD_MODEL }).pipe(
     Effect.filterOrFail((result) => encodeJson(result.value).includes(`"${CHILD_MODEL}"`)),
@@ -1119,7 +1138,7 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
     ),
   );
   yield* Console.error(
-    `  ${tools.size} MCP tools; control: ${control.names.cancelMany ?? "task_cancel loop"}, ${control.names.listTasks ?? "task_status loop"}, ${control.names.delegateMany ?? "delegate_task"}`,
+    `  ${tools.names.size} MCP tools; control: ${control.bulk ? "bulk task_cancel (list, taskIds)" : "single-task loop"}`,
   );
   samples.rssBeforeKB = (yield* procStat(server.pid)).rssKB;
 
@@ -1245,7 +1264,18 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
     "stopPartial",
     Effect.gen(function* () {
       const started = yield* nowMs;
-      const cancelErrors = yield* control.cancel(partwayIds, workload.concurrency);
+      // With bulk control the agent's way: list the open tasks, pick by title, stop by ids.
+      let targets: ReadonlyArray<string> = partwayIds;
+      let listMs: number | null = null;
+      if (control.bulk) {
+        const listed = yield* control.list("open");
+        listMs = Math.round((yield* nowMs) - started);
+        targets = listed.rows.flatMap((row) => {
+          const index = Number(/Bench child (\d+)$/.exec(row.title ?? "")?.[1]);
+          return Number.isInteger(index) && classOf(index) === "partway" ? [row.taskId] : [];
+        });
+      }
+      const cancelErrors = yield* control.cancel(targets, workload.concurrency);
       const requestMs = Math.round((yield* nowMs) - started);
       const stopped = yield* events
         .until(
@@ -1255,13 +1285,18 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
         )
         .pipe(Effect.option);
       const stoppedMs = Option.isSome(stopped) ? Math.round((yield* nowMs) - started) : null;
-      return { cancelErrors, requestMs, stoppedMs };
+      return { cancelErrors, requestMs, stoppedMs, listMs, picked: targets.length };
     }),
   );
   yield* check(
     "stop requests for part-way children succeeded",
     stopPartial.result.cancelErrors === 0,
     `${stopPartial.result.cancelErrors} failed`,
+  );
+  yield* check(
+    "the task list showed every part-way child",
+    stopPartial.result.picked === partwayIds.length,
+    `${stopPartial.result.picked} of ${partwayIds.length}`,
   );
   yield* events.refresh;
   const wrongly = [...events.children].filter(
@@ -1355,6 +1390,8 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
     "stopAll",
     Effect.gen(function* () {
       const started = yield* nowMs;
+      // The ids, not `all: true`: a child whose turn ended but whose run the server has not
+      // settled is still open there, and a Stop then ends it interrupted, by design.
       const cancelErrors = yield* control.cancel(remaining, workload.concurrency);
       const requestMs = Math.round((yield* nowMs) - started);
       const since = Effect.map(nowMs, (now) => Math.round(now - started));
@@ -1427,6 +1464,20 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
   // A full sweep, from a turn of its own: every finished child keeps its result, every stopped
   // one says so.
   yield* holdTurn("sweep");
+  // The same sweep as task list pages, beside the one task_status call per task below.
+  let listSweepMs: number | null = null;
+  if (control.bulk) {
+    const listStart = yield* nowMs;
+    const listed = yield* control.list().pipe(Effect.option);
+    listSweepMs = Option.isSome(listed) ? Math.round((yield* nowMs) - listStart) : null;
+    const rows = Option.isSome(listed) ? listed.value.rows.length : 0;
+    const open = Option.isSome(listed) ? Number(listed.value.counts.open ?? -1) : -1;
+    yield* check(
+      "the task list holds every task, none open",
+      rows === taskIds.length && open === 0,
+      `${rows} of ${taskIds.length} rows, ${open} open`,
+    );
+  }
   const sweepStart = yield* nowMs;
   const views = yield* control
     .statuses(
@@ -1493,7 +1544,13 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
       name.startsWith("server.trace.ndjson"),
     );
     const summary = spanSummary(windows);
-    for (const name of traces) summary.addFile(yield* fs.readFileString(path.join(logs, name)));
+    const kept = path.join(workload.profileDir, `n${n}-traces`);
+    yield* fs.makeDirectory(kept, { recursive: true });
+    for (const name of traces) {
+      summary.addFile(yield* fs.readFileString(path.join(logs, name)));
+      // Kept for the span tools; the case's state goes when it ends.
+      yield* fs.copyFile(path.join(logs, name), path.join(kept, name));
+    }
     const file = path.join(workload.profileDir, `n${n}-spans.json`);
     yield* fs.writeFileString(file, encodeJson(summary.result()));
     yield* Console.error(`  span summary per phase: ${file}`);
@@ -1508,7 +1565,7 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
   const result: ScaleCase = {
     n,
     concurrency: workload.concurrency,
-    control: control.names,
+    control: { cancel: control.bulk ? "bulk" : "loop" },
     fanout: {
       call: latency(fanout.result.results.map((each) => each.ms).filter(Number.isFinite)),
       errors: errors.length,
@@ -1530,6 +1587,7 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
     stopPartial: {
       targets: partwayIds.length,
       requestMs: stopPartial.result.requestMs,
+      listMs: stopPartial.result.listMs,
       stoppedMs: stopPartial.result.stoppedMs,
       controlTurnMs: Option.getOrNull(controlTurnMs),
       restFinishedMs,
@@ -1546,6 +1604,7 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
       phase: stopAll.phase,
     },
     statusSweepMs,
+    listSweepMs,
     wakes: { completions, wakeTurns, lateWakeTurns, wakeSample },
     resources: {
       rssPeakMB: Math.round(samples.rssPeakKB / 1024),
@@ -1682,6 +1741,12 @@ const workloadFlags = {
     ),
     Flag.withDefault(false),
   ),
+  control: Flag.Literals("control", ["auto", "loop"]).pipe(
+    Flag.withDescription(
+      "auto: bulk task_cancel (list, taskIds) where the checkout has it. loop: one task_cancel per task everywhere, for 1000 calls vs 1.",
+    ),
+    Flag.withDefault("auto" as const),
+  ),
   workDir: Flag.String("work-dir").pipe(
     Flag.withDescription(
       "Where each case's server state lives; removed after the case. Default: the OS temp dir.",
@@ -1695,6 +1760,7 @@ type WorkloadFlags = {
   readonly steps: number;
   readonly stepMs: number;
   readonly restart: boolean;
+  readonly control: "auto" | "loop";
   readonly workDir: Option.Option<string>;
 };
 
@@ -1719,6 +1785,7 @@ const toWorkload = Effect.fn("orchestrationScale.toWorkload")(function* (
     steps: Math.max(2, flags.steps),
     stepMs: flags.stepMs,
     restart: flags.restart,
+    control: flags.control,
     profileDir,
     workDir,
   } satisfies Workload;
@@ -1851,14 +1918,14 @@ const orchestrationScaleCommand = Command.make("orchestration-scale").pipe(
 Each case (one per --n) measures, in order:
   fanout      N delegate_task calls, --concurrency at once: call p50/p95/p99/max, wall time, time until every child agent got its prompt and until the snapshot (done / part-way / waiting).
   responsive  While children run: task_status, t3_thread_list and t3_thread_read latency from the parent; a user message's time to reach the parent and to show its reply on a client, behind any queued completion wakes; loop delay.
-  stopPartial Stop only the part-way children: request and stopped time, that no other child stopped, then the not-started ones are released and must finish with their results.
+  stopPartial Stop only the part-way children (with bulk control: list the open tasks, pick them by title, stop by ids): request and stopped time, that no other child stopped, then the not-started ones are released and must finish with their results.
   stopAll     Stop every open child: request, stopped and quiet time (no active run in the database), runs left active, child agent processes left and orphans outside the server's tree.
   wakes       Wake turns the parent ran against children that finished on their own; fewer means wakes coalesced.
   resources   Server RSS, heap after GC, CPU, open fds, agent processes and their RSS, event rows, database size, error lines in the server log, stuck runs.
   restart     With --restart: the server restarts with held tasks open before stop-all; ready and recovery time.
 Every phase also records server loop delay and the bytes and messages a web-like client (shell plus the parent thread) received. Correctness checks print as they run and land in the file.
 
-The control adapter reads tools/list: a checkout that advertises a bulk tool (task list, cancel many, batch delegate) gets it instead of a loop over task_status / task_cancel / delegate_task. The names live in CONTROL_TOOLS at the top of this file.
+The control adapter reads tools/list: where task_cancel advertises \`taskIds\`, stops go through it in bulk (\`list: true\`, then \`taskIds\`) and the final sweep also times the task list; elsewhere, or with --control loop, it calls task_cancel once per task. Delegation and the per-task result check always use delegate_task and task_status.
 
 On a clean Ubuntu VM after \`vp i\`:
   systemd-run --user --scope -p MemoryMax=12G node scripts/metrics/orchestration/orchestration-scale.ts run --n 10,100,1000 --cpu-profile --out orchestration-scale.json
