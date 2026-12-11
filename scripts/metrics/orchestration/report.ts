@@ -55,12 +55,8 @@ const Phase = Schema.Struct({
 export const ScaleCase = Schema.Struct({
   n: Schema.Number,
   concurrency: Schema.Number,
-  /** Which control path ran: bulk tools the checkout advertised, or single-task tools in a loop. */
-  control: Schema.Struct({
-    listTasks: Schema.NullOr(Schema.String),
-    cancelMany: Schema.NullOr(Schema.String),
-    delegateMany: Schema.NullOr(Schema.String),
-  }),
+  /** Which stop path ran: bulk `task_cancel` or one call per task. Absent in older files. */
+  control: Schema.Struct({ cancel: Schema.optional(Schema.Literals(["bulk", "loop"])) }),
   fanout: Schema.Struct({
     call: Latency,
     errors: Schema.Number,
@@ -86,8 +82,10 @@ export const ScaleCase = Schema.Struct({
   }),
   stopPartial: Schema.Struct({
     targets: Schema.Number,
-    /** Until every stop request returned. */
+    /** Until every stop request returned, the task list included. */
     requestMs: Schema.NullOr(Schema.Number),
+    /** With bulk control, the `list: true` pages that picked the targets. */
+    listMs: Schema.optional(Schema.NullOr(Schema.Number)),
     /** Until every targeted child agent ended its turn. */
     stoppedMs: Schema.NullOr(Schema.Number),
     /** Until the held follow-up turn that issues the stop started, behind queued wakes. */
@@ -110,6 +108,8 @@ export const ScaleCase = Schema.Struct({
   }),
   /** A full sweep of every task's status through the control adapter, at the end. */
   statusSweepMs: Schema.NullOr(Schema.Number),
+  /** With bulk control, the same sweep as `list: true` pages. */
+  listSweepMs: Schema.optional(Schema.NullOr(Schema.Number)),
   wakes: Schema.Struct({
     /** Children that finished on their own and so owe the parent a completion wake. */
     completions: Schema.Number,
@@ -213,6 +213,7 @@ export function flatten(item: ScaleCase): ReadonlyMap<string, number> {
   put("stopAll.orphanProcesses", item.stopAll.orphanProcesses);
   putPhase("stopAll", item.stopAll.phase);
   put("statusSweepMs", item.statusSweepMs);
+  put("listSweepMs", item.listSweepMs);
   put("wakes.wakeTurns", item.wakes.wakeTurns);
   put("resources.rssPeakMB", item.resources.rssPeakMB);
   put("resources.heapAfterGcMB", item.resources.heapAfterGcMB);
@@ -323,7 +324,9 @@ export function summaryTable(cases: ReadonlyArray<ScaleCase>) {
       "active runs / orphans after stop all",
       (c) => `${c.stopAll.activeRunsAfter} / ${c.stopAll.orphanProcesses}`,
     ],
+    ["stop control", (c) => c.control.cancel ?? "–"],
     ["status sweep of all tasks ms", (c) => cell(c.statusSweepMs)],
+    ["task list sweep of all tasks ms", (c) => cell(c.listSweepMs)],
     [
       "wake turns (late) / completions",
       (c) => `${c.wakes.wakeTurns} (${c.wakes.lateWakeTurns ?? "–"}) / ${c.wakes.completions}`,

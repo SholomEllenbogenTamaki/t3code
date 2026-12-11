@@ -164,9 +164,20 @@ const server = NodeHttp.createServer((request, response) => {
         case "GET /tools": {
           await ensureMcp();
           const listed = (await mcpPost({ id: nextMcpId++, method: "tools/list", params: {} })) as {
-            tools: ReadonlyArray<{ name: string }>;
+            tools: ReadonlyArray<{
+              name: string;
+              inputSchema?: { properties?: Record<string, unknown> };
+            }>;
           };
-          return { tools: listed.tools.map((tool) => tool.name) };
+          return {
+            tools: listed.tools.map((tool) => tool.name),
+            inputs: Object.fromEntries(
+              listed.tools.map((tool) => [
+                tool.name,
+                Object.keys(tool.inputSchema?.properties ?? {}),
+              ]),
+            ),
+          };
         }
         case "POST /call":
           return await callTool(String(body.name), body.arguments ?? {});
