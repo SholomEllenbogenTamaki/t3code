@@ -238,7 +238,7 @@ export const layerObserver = Layer.effect(
       refresh: Effect.fn("RunFinalizationService.refresh")(
         function* ({ cwd, threadId, runId }) {
           const local = yield* refreshLocal(cwd);
-          const thread = yield* projections.getThreadShell(threadId);
+          const thread = yield* projections.findThread(threadId);
           if (!thread) return;
           // Forge discovery probes can take seconds; like the PR lookup, the next turn must not wait.
           yield* refreshMissingRepositoryIdentity(thread.projectId).pipe(
@@ -246,7 +246,9 @@ export const layerObserver = Layer.effect(
           );
           if (local.refName === null || local.isDefaultRef) return;
           if (thread.branch !== local.refName) return;
-          if (thread.activeRunId !== null && thread.activeRunId !== runId) return;
+          // Which run is active comes from the shell, which only a branch with a lookup needs.
+          const activeRunId = (yield* projections.getThreadShell(threadId))?.activeRunId ?? null;
+          if (activeRunId !== null && activeRunId !== runId) return;
           // The forge CLI can take minutes, so the next turn must not wait for it. A newer
           // turn's lookup replaces a running one instead of queueing behind the cwd's lock.
           yield* vcsStatus.refreshPullRequestStatus(cwd).pipe(
