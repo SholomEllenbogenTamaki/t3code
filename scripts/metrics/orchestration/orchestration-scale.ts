@@ -930,6 +930,17 @@ const database = (dir: CaseDir) => {
           return Number(row?.n ?? 0);
         }),
       ),
+    /** Threads other than `excludeThread` with a run queued or running. */
+    activeRunThreads: (excludeThread: string) =>
+      query(
+        Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const rows = yield* sql<{ thread_id: string }>`
+            SELECT DISTINCT thread_id FROM orchestration_v2_projection_runs
+            WHERE thread_id != ${excludeThread} AND status IN ${sql.in(ACTIVE_RUN)}`;
+          return new Set(rows.map((row) => row.thread_id));
+        }),
+      ),
     parentActive: (threadId: string) =>
       query(
         Effect.gen(function* () {
@@ -1354,6 +1365,7 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
     yield* Console.error("  restarting the server with open tasks");
     promptsBeforeRestart = (yield* agent.state).prompts.length;
     const openBefore = yield* db.activeRuns(parentThread);
+    const openThreads = yield* db.activeRunThreads(parentThread);
     yield* Scope.close(clientScope, Exit.void);
     yield* server.stop;
     const restartScope = yield* Scope.make();
@@ -1362,8 +1374,13 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
       Scope.provide(restartScope),
     );
     const recoveredStart = yield* nowMs;
-    const recovered = yield* db.activeRuns(parentThread).pipe(
-      Effect.filterOrFail((active) => active === 0 || active < openBefore),
+    // A bench child's continuation ends its turn at once, so a thread open at restart has
+    // recovered once nothing on it is queued or running, whether it resumed or ended.
+    const stuckThreads = db
+      .activeRunThreads(parentThread)
+      .pipe(Effect.map((active) => [...openThreads].filter((thread) => active.has(thread))));
+    const recovered = yield* stuckThreads.pipe(
+      Effect.filterOrFail((stuck) => stuck.length === 0),
       Effect.retry({ schedule: Schedule.spaced(Duration.millis(200)), times: 600 }),
       Effect.option,
     );
@@ -1376,10 +1393,11 @@ const runCase = Effect.fn("orchestrationScale.runCase")(function* (
       recoveredMs: Option.isSome(recovered) ? Math.round((yield* nowMs) - recoveredStart) : null,
       activeRunsAfter: yield* db.activeRuns(parentThread),
     };
+    const stuck = Option.isSome(recovered) ? 0 : (yield* stuckThreads).length;
     yield* check(
-      "server came back with open tasks",
-      true,
-      `${openBefore} open before, ${restart.activeRunsAfter} after`,
+      "every task open at restart resumed or ended",
+      Option.isSome(recovered),
+      `${openBefore} open before, ${stuck} of ${openThreads.size} threads still active`,
     );
     yield* holdTurn("after-restart");
   }
