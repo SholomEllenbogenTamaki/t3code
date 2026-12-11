@@ -2450,6 +2450,44 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }).pipe(Effect.provide(Layer.fresh(layerEffectOutboxProvided))),
   );
 
+  it.effect("claims a prioritized thread's effects ahead of older backlog, in thread order", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const workerId = "priority-worker";
+      const commandId = CommandId.make("command:foundation-priority");
+      const parent = ThreadId.make("thread:foundation-priority:parent");
+      const effect = (id: string, threadId: ThreadId) => ({
+        id: `effect:foundation-priority:${id}`,
+        commandId,
+        threadId,
+        request: { type: "terminal.cleanup" as const },
+      });
+      const claim = Effect.map(outbox.claimNext({ workerId }), (claimed) =>
+        Option.getOrUndefined(claimed)?.id.replace("effect:foundation-priority:", ""),
+      );
+      yield* outbox.enqueue([
+        effect("child-1", ThreadId.make("thread:foundation-priority:child-1")),
+        effect("child-2", ThreadId.make("thread:foundation-priority:child-2")),
+      ]);
+      yield* TestClock.adjust("1 second");
+      yield* outbox.enqueue([effect("parent-1", parent), effect("parent-2", parent)]);
+      yield* outbox.prioritizeThread(parent);
+
+      assert.equal(yield* claim, "parent-1");
+      // The thread's next effect still waits for the one running; the backlog fills the slot.
+      assert.equal(yield* claim, "child-1");
+      yield* outbox.succeed({ effectId: "effect:foundation-priority:parent-1", workerId });
+      assert.equal(yield* claim, "parent-2");
+      yield* outbox.succeed({ effectId: "effect:foundation-priority:parent-2", workerId });
+
+      // Priority lapses when nobody acts on the thread again.
+      yield* TestClock.adjust("2 minutes");
+      yield* outbox.enqueue([effect("parent-3", parent)]);
+      assert.equal(yield* claim, "child-2");
+      assert.equal(yield* claim, "parent-3");
+    }).pipe(Effect.provide(Layer.fresh(layerEffectOutboxProvided))),
+  );
+
   it.effect("runs distinct threads concurrently while serializing effects within a thread", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
