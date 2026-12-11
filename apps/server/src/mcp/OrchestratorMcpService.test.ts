@@ -4625,6 +4625,7 @@ describe("OrchestratorMcpService bulk task control", () => {
       const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
       const remoteStops = yield* Ref.make<ReadonlyArray<NodeId>>([]);
       const selections = new Map<string, ReadonlySet<string>>();
+      const remoteStopKeys: Array<string | undefined> = [];
       const row = (spec: TaskSpec, index: number) => ({
         id: taskOf(spec.name),
         threadId: parentThreadId,
@@ -4771,8 +4772,9 @@ describe("OrchestratorMcpService bulk task control", () => {
         Layer.mock(SecretRequests.SecretRequests)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({
           runStatus: () => Effect.succeed("running"),
-          cancel: (_scope, task) =>
+          cancel: (_scope, task, { clientRequestId }) =>
             Ref.update(remoteStops, (ids) => [...ids, task.id]).pipe(
+              Effect.tap(() => Effect.sync(() => remoteStopKeys.push(clientRequestId))),
               Effect.andThen(
                 Effect.sync(() => {
                   tasks.get(task.id)!.status = "cancelled";
@@ -4812,7 +4814,7 @@ describe("OrchestratorMcpService bulk task control", () => {
           tasks.set(taskOf(spec.name), { ...spec });
           byChild.set(childOf(spec.name), taskOf(spec.name));
         });
-      return { scope, dispatched, stoppedThreads, remoteStops, run, delegate };
+      return { scope, dispatched, stoppedThreads, remoteStops, remoteStopKeys, run, delegate };
     });
 
   it.effect("lists tasks with counts, a status filter and pages, and acknowledges none", () =>
@@ -4946,6 +4948,24 @@ describe("OrchestratorMcpService bulk task control", () => {
       );
       assert.deepEqual(yield* stoppedThreads, [childOf("local")]);
       assert.deepEqual(yield* Ref.get(remoteStops), [taskOf("far")]);
+    }),
+  );
+
+  it.effect("gives each remote stop a short key of its own, however long the request id", () =>
+    Effect.gen(function* () {
+      const far = { name: "far", status: "running", remote: true } as const;
+      const { scope, remoteStopKeys, run, delegate } = yield* harness([far]);
+      yield* run((service) =>
+        Effect.gen(function* () {
+          yield* service.cancelTasks(scope, { all: true, clientRequestId: `${"a".repeat(160)}1` });
+          yield* delegate(far);
+          yield* service.cancelTasks(scope, { all: true, clientRequestId: `${"a".repeat(160)}2` });
+        }),
+      );
+      const [first, second] = remoteStopKeys;
+      assert.notEqual(first, second);
+      // The link wraps it with the caller and the remote thread, under its 256-character limit.
+      for (const key of remoteStopKeys) assert.isAtMost(key!.length, 64);
     }),
   );
 

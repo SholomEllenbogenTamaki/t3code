@@ -1,3 +1,4 @@
+import * as NodeCrypto from "node:crypto";
 import {
   CommandId,
   ProviderDriverKind,
@@ -975,7 +976,7 @@ function listedTaskState(
 
 /** One item's key under a batch key, short enough for a linked environment's `clientRequestId`. */
 function batchItemKey(key: string, item: string): string {
-  return `${key.slice(0, 160)}:${item}`;
+  return `batch:${NodeCrypto.createHash("sha256").update(`${key}\n${item}`).digest("base64url")}`;
 }
 
 type BatchItemOutcome<A> =
