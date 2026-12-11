@@ -2317,11 +2317,16 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       const commit = yield* resolveCheckpointCommit(input.cwd, input.fromCheckpointRef);
       if (commit === null) return false;
       // `submodule foreach` runs a shell script; a repository without .gitmodules has none to list.
-      const topLevel = (yield* execute({
-        operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
-        cwd: input.cwd,
-        args: ["rev-parse", "--show-toplevel"],
-      })).stdout.replace(/\n$/, "");
+      // A folder holding its own .git is its repository's top level.
+      const topLevel = (yield* fileSystem
+        .exists(path.join(input.cwd, ".git"))
+        .pipe(Effect.orElseSucceed(() => false)))
+        ? input.cwd
+        : (yield* execute({
+            operation: VcsProcess.CHECKPOINT_CAPTURE_OPERATION,
+            cwd: input.cwd,
+            args: ["rev-parse", "--show-toplevel"],
+          })).stdout.replace(/\n$/, "");
       const mayHaveSubmodules = yield* fileSystem
         .exists(path.join(topLevel, ".gitmodules"))
         .pipe(Effect.orElseSucceed(() => true));
