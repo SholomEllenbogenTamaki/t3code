@@ -110,11 +110,12 @@ export interface VcsCheckpointOps {
     input: Omit<VcsRestoreCheckpointInput, "fallbackToHead">,
   ) => Effect.Effect<boolean, VcsError>;
   /**
-   * Names `fromCheckpointRef`'s commit `toCheckpointRef` too, keeping an existing one. False, copying
-   * nothing, when the source is absent or the folder holds populated submodules (their own refs).
+   * Names `fromCheckpointRef`'s commit `toCheckpointRef` too, keeping an existing one unless
+   * `replace`. False, copying nothing, when the source is absent or the folder holds populated
+   * submodules (their own refs).
    */
   readonly copyCheckpointRef: (
-    input: Omit<VcsListAuthoredPathsInput, "range">,
+    input: Omit<VcsListAuthoredPathsInput, "range"> & { readonly replace?: boolean },
   ) => Effect.Effect<boolean, VcsError>;
   /**
    * Names `fromCheckpointRef`'s commit `toCheckpointRef` too when a capture of the folder would

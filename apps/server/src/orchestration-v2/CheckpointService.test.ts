@@ -593,135 +593,158 @@ it.effect(
     }),
 );
 
-it.effect(
-  "threads starting in one folder share a baseline yet keep their own diff and rewind",
-  () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const cwd = yield* fileSystem.realPath(
-        yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-shared-baseline-" }),
+it.effect("threads in one folder share snapshots yet keep their own diff and rewind", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fileSystem.realPath(
+      yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-shared-baseline-" }),
+    );
+    const git = (...args: ReadonlyArray<string>) =>
+      Effect.sync(() =>
+        NodeChildProcess.execFileSync("git", args, { cwd, encoding: "utf8" }).trim(),
       );
-      const git = (...args: ReadonlyArray<string>) =>
-        Effect.sync(() =>
-          NodeChildProcess.execFileSync("git", args, { cwd, encoding: "utf8" }).trim(),
-        );
-      yield* git("init", "-q", "-b", "main");
-      yield* fileSystem.writeFileString(path.join(cwd, "a.txt"), "one\n");
-      yield* git("add", ".");
-      yield* git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
+    yield* git("init", "-q", "-b", "main");
+    yield* fileSystem.writeFileString(path.join(cwd, "a.txt"), "one\n");
+    yield* git("add", ".");
+    yield* git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init");
 
-      const scopeFor = (name: string): OrchestrationV2CheckpointScope => ({
-        id: CheckpointScopeId.make(`checkpoint-scope:shared-${name}`),
-        threadId: ThreadId.make(`thread:shared-${name}`),
-        runId: RunId.make(`run:shared-${name}:1`),
-        nodeId: NodeId.make(`node:shared-${name}:1`),
-        parentScopeId: null,
-        providerThreadId: ProviderThreadId.make(`provider-thread:shared-${name}`),
-        kind: "root_run",
-        ordinalWithinParent: 0,
-        advancesAppRunCount: true,
-        cwd,
-        createdAt: DateTime.makeUnsafe("2026-07-28T00:00:00.000Z"),
-      });
-      const [busy, first, second] = [scopeFor("busy"), scopeFor("first"), scopeFor("second")];
+    const scopeFor = (name: string): OrchestrationV2CheckpointScope => ({
+      id: CheckpointScopeId.make(`checkpoint-scope:shared-${name}`),
+      threadId: ThreadId.make(`thread:shared-${name}`),
+      runId: RunId.make(`run:shared-${name}:1`),
+      nodeId: NodeId.make(`node:shared-${name}:1`),
+      parentScopeId: null,
+      providerThreadId: ProviderThreadId.make(`provider-thread:shared-${name}`),
+      kind: "root_run",
+      ordinalWithinParent: 0,
+      advancesAppRunCount: true,
+      cwd,
+      createdAt: DateTime.makeUnsafe("2026-07-28T00:00:00.000Z"),
+    });
+    const [busy, first, second] = [scopeFor("busy"), scopeFor("first"), scopeFor("second")];
 
-      // The busy thread's capture holds the folder until released, so both baselines queue behind it.
-      const busyStarted = yield* Deferred.make<void>();
-      const releaseBusy = yield* Deferred.make<void>();
-      const snapshots = yield* Ref.make(0);
-      const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
-      const layerStore = Layer.effect(
-        CheckpointStore.CheckpointStore,
-        Effect.gen(function* () {
-          const store = yield* CheckpointStore.CheckpointStore;
-          return {
-            ...store,
-            captureCheckpoint: (input) =>
-              Effect.gen(function* () {
-                yield* Ref.update(snapshots, (count) => count + 1);
-                if (input.checkpointRef.includes("/ordinal/1")) {
-                  yield* Deferred.succeed(busyStarted, undefined);
-                  yield* Deferred.await(releaseBusy);
-                }
-                return yield* store.captureCheckpoint(input);
-              }),
-          } satisfies CheckpointStore.CheckpointStore["Service"];
-        }),
-      ).pipe(
-        Layer.provide(
-          CheckpointStore.layer.pipe(
-            Layer.provide(
-              VcsDriverRegistry.layer.pipe(
-                Layer.provide(VcsProcess.layer.pipe(Layer.provide(layerNode))),
-              ),
+    // The busy thread's capture holds the folder until released, so the others queue behind it.
+    let held:
+      | {
+          readonly ref: string;
+          readonly started: Deferred.Deferred<void>;
+          readonly release: Deferred.Deferred<void>;
+        }
+      | undefined;
+    const snapshots = yield* Ref.make(0);
+    const layerNode = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer);
+    const layerStore = Layer.effect(
+      CheckpointStore.CheckpointStore,
+      Effect.gen(function* () {
+        const store = yield* CheckpointStore.CheckpointStore;
+        return {
+          ...store,
+          captureCheckpoint: (input) =>
+            Effect.gen(function* () {
+              yield* Ref.update(snapshots, (count) => count + 1);
+              const hold = held;
+              if (hold !== undefined && input.checkpointRef === hold.ref) {
+                yield* Deferred.succeed(hold.started, undefined);
+                yield* Deferred.await(hold.release);
+              }
+              return yield* store.captureCheckpoint(input);
+            }),
+        } satisfies CheckpointStore.CheckpointStore["Service"];
+      }),
+    ).pipe(
+      Layer.provide(
+        CheckpointStore.layer.pipe(
+          Layer.provide(
+            VcsDriverRegistry.layer.pipe(
+              Layer.provide(VcsProcess.layer.pipe(Layer.provide(layerNode))),
             ),
-            Layer.provide(layerNode),
           ),
+          Layer.provide(layerNode),
         ),
-      );
-      const layerTest = CheckpointService.layer.pipe(
-        Layer.provide(Layer.mergeAll(IdAllocator.layer, layerNoTrackedFolders, layerStore)),
-        Layer.provideMerge(NodeCrypto.layer),
-      );
+      ),
+    );
+    const layerTest = CheckpointService.layer.pipe(
+      Layer.provide(Layer.mergeAll(IdAllocator.layer, layerNoTrackedFolders, layerStore)),
+      Layer.provideMerge(NodeCrypto.layer),
+    );
 
-      yield* Effect.gen(function* () {
-        const checkpoints = yield* CheckpointService.CheckpointServiceV2;
-        const turnCheckpoint = (scope: OrchestrationV2CheckpointScope) =>
-          checkpoints.capture({
-            scope,
-            ordinalWithinScope: 1,
-            runId: scope.runId!,
-            nodeId: scope.nodeId!,
-            appRunOrdinal: 1,
-            capturedAt: scope.createdAt,
-          });
-        const busyTurn = yield* turnCheckpoint(busy).pipe(Effect.forkChild);
-        yield* Deferred.await(busyStarted);
-        const baselines = yield* Effect.forEach(
+    yield* Effect.gen(function* () {
+      const checkpoints = yield* CheckpointService.CheckpointServiceV2;
+      const refOf = (scope: OrchestrationV2CheckpointScope, ordinalWithinScope: number) =>
+        CheckpointService.checkpointRefForScopeOrdinal({ scopeId: scope.id, ordinalWithinScope });
+      const commitOf = (scope: OrchestrationV2CheckpointScope, ordinalWithinScope: number) =>
+        Effect.flatMap(refOf(scope, ordinalWithinScope), (ref) =>
+          git("rev-parse", `${ref}^{commit}`),
+        );
+      const turnCheckpoint = (scope: OrchestrationV2CheckpointScope, ordinalWithinScope: number) =>
+        checkpoints.capture({
+          scope,
+          ordinalWithinScope,
+          runId: scope.runId!,
+          nodeId: scope.nodeId!,
+          appRunOrdinal: ordinalWithinScope,
+          capturedAt: scope.createdAt,
+        });
+      // Runs `queued` while the busy thread's capture holds the folder.
+      const behindBusy = <A, E>(ordinalWithinScope: number, queued: Effect.Effect<A, E>) =>
+        Effect.gen(function* () {
+          const hold = {
+            ref: yield* refOf(busy, ordinalWithinScope),
+            started: yield* Deferred.make<void>(),
+            release: yield* Deferred.make<void>(),
+          };
+          held = hold;
+          const busyTurn = yield* turnCheckpoint(busy, ordinalWithinScope).pipe(Effect.forkChild);
+          yield* Deferred.await(hold.started);
+          const waiting = yield* queued.pipe(Effect.forkChild);
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(hold.release, undefined);
+          yield* Fiber.join(busyTurn);
+          return yield* Fiber.join(waiting);
+        });
+
+      yield* behindBusy(
+        1,
+        Effect.forEach(
           [first, second],
           (scope) => checkpoints.captureBaseline({ scope, ordinalWithinScope: 0 }),
           { concurrency: "unbounded", discard: true },
-        ).pipe(Effect.forkChild);
-        yield* Effect.yieldNow;
-        yield* Deferred.succeed(releaseBusy, undefined);
-        yield* Fiber.join(busyTurn);
-        yield* Fiber.join(baselines);
+        ),
+      );
+      // One snapshot for both baselines, plus the busy thread's.
+      assert.strictEqual(yield* Ref.get(snapshots), 2);
+      assert.strictEqual(yield* commitOf(second, 0), yield* commitOf(first, 0));
 
-        const refOf = (scope: OrchestrationV2CheckpointScope, ordinalWithinScope: number) =>
-          CheckpointService.checkpointRefForScopeOrdinal({ scopeId: scope.id, ordinalWithinScope });
-        const firstBaseline = yield* refOf(first, 0);
-        const secondBaseline = yield* refOf(second, 0);
-        // One snapshot for both baselines, plus the busy thread's.
-        assert.strictEqual(yield* Ref.get(snapshots), 2);
-        assert.strictEqual(
-          yield* git("rev-parse", `${secondBaseline}^{commit}`),
-          yield* git("rev-parse", `${firstBaseline}^{commit}`),
-        );
+      yield* fileSystem.writeFileString(path.join(cwd, "b.txt"), "two\n");
+      const turns = yield* behindBusy(
+        2,
+        Effect.forEach([first, second], (scope) => turnCheckpoint(scope, 1), {
+          concurrency: "unbounded",
+        }),
+      );
+      assert.strictEqual(yield* Ref.get(snapshots), 4);
+      assert.strictEqual(yield* commitOf(second, 1), yield* commitOf(first, 1));
+      assert.deepEqual(
+        turns.map((turn) => turn.files.map((file) => file.path)),
+        [["b.txt"], ["b.txt"]],
+      );
 
-        yield* fileSystem.writeFileString(path.join(cwd, "b.txt"), "two\n");
-        const secondTurn = yield* turnCheckpoint(second);
-        assert.deepEqual(
-          secondTurn.files.map((file) => file.path),
-          ["b.txt"],
-        );
-        const baseline = yield* checkpoints.materializeBaselineCheckpoint({
-          scope: second,
-          ordinalWithinScope: 0,
-          nodeId: second.nodeId!,
-          capturedAt: second.createdAt,
-        });
-        yield* checkpoints.restore({
-          targets: [{ scope: second, checkpoint: baseline }],
-          scopes: [second],
-        });
-        assert.isFalse(yield* fileSystem.exists(path.join(cwd, "b.txt")));
-        assert.strictEqual(yield* fileSystem.readFileString(path.join(cwd, "a.txt")), "one\n");
-        // The rewind left the other thread's baseline where it was.
-        assert.strictEqual(
-          yield* git("rev-parse", `${firstBaseline}^{commit}`),
-          yield* git("rev-parse", `${secondBaseline}^{commit}`),
-        );
-      }).pipe(Effect.provide(layerTest));
-    }).pipe(Effect.provide(NodeServices.layer)),
+      const baseline = yield* checkpoints.materializeBaselineCheckpoint({
+        scope: second,
+        ordinalWithinScope: 0,
+        nodeId: second.nodeId!,
+        capturedAt: second.createdAt,
+      });
+      yield* checkpoints.restore({
+        targets: [{ scope: second, checkpoint: baseline }],
+        scopes: [second],
+      });
+      assert.isFalse(yield* fileSystem.exists(path.join(cwd, "b.txt")));
+      assert.strictEqual(yield* fileSystem.readFileString(path.join(cwd, "a.txt")), "one\n");
+      // The rewind left the other thread's checkpoints where they were.
+      assert.strictEqual(yield* commitOf(first, 0), yield* commitOf(second, 0));
+      assert.strictEqual(yield* commitOf(first, 1), yield* commitOf(second, 1));
+    }).pipe(Effect.provide(layerTest));
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
